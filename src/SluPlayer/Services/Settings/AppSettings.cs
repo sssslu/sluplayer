@@ -23,6 +23,9 @@ public sealed class AppSettings
     public string AudioDownloadDir { get; set; } = AppPaths.DefaultMusicDownloadDir;
     /// <summary>best | 2160 | 1440 | 1080 | 720 | 480 | 360</summary>
     public string DownloadQuality { get; set; } = "best";
+    public bool Equalizer { get; set; }
+    /// <summary>Gain in dB of each band of PlayerEngine.EqualizerBands.</summary>
+    public double[] EqualizerGains { get; set; } = new double[10];
 
     // ---- download window (last choices) ------------------------------------
     /// <summary>video | audio</summary>

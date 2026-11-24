@@ -52,6 +52,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         HwdecChoices = hwdec;
 
         EnsureDownloadQualityChoice();
+        EqBands = PlayerEngine.EqualizerBands.Select((f, i) => new EqBand(this, i, f >= 1000 ? $"{f / 1000}k" : f.ToString(Inv))).ToList();
         ReadLogins();
         LoginDialog.LoginChanged += OnLoginChanged;
         _ = RefreshAssociationAsync();
@@ -87,6 +88,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
         EnsureDownloadQualityChoice();
         ReadLogins();
         OnPropertyChanged(string.Empty);
+        foreach (var band in EqBands) band.Refresh();
         _ = RefreshAssociationAsync();
     }
 
@@ -185,6 +187,87 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     private async Task BrowseScreenshotDir()
     {
         if (await PickFolderAsync("스크린샷 폴더", ScreenshotDir) is { } dir) ScreenshotDir = dir;
+    }
+
+    // =====================================================================
+    // 이퀄라이저
+    // =====================================================================
+
+    public bool EqualizerOn
+    {
+        get => _s.Equalizer;
+        set => Set(_s.Equalizer, value, v => _s.Equalizer = v, _ => _player.ApplyEqualizer());
+    }
+
+    public IReadOnlyList<EqBand> EqBands { get; }
+
+    private static readonly (string Name, double[] Gains)[] EqPresets =
+    [
+        ("평탄", [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("저음 강조", [6, 5, 4, 2, 0, 0, 0, 0, 0, 0]),
+        ("고음 강조", [0, 0, 0, 0, 0, 1, 2, 4, 5, 6]),
+        ("목소리", [-3, -2, -1, 0, 2, 3, 3, 2, 0, -1]),
+        ("V자", [5, 4, 2, 0, -2, -2, 0, 2, 4, 5]),
+    ];
+
+    private const string CustomPreset = "사용자 지정";
+
+    public IReadOnlyList<Choice> EqPresetChoices { get; } =
+        [.. EqPresets.Select(p => new Choice(p.Name, p.Name)), new Choice(CustomPreset, CustomPreset)];
+
+    public string EqPreset
+    {
+        get => EqPresets.FirstOrDefault(p => p.Gains.SequenceEqual(Gains())).Name ?? CustomPreset;
+        set
+        {
+            if (_disposed || value is null || value == EqPreset) return;
+            var preset = EqPresets.FirstOrDefault(p => p.Name == value);
+            if (preset.Gains == null) return; // "사용자 지정" only names the gains set by hand
+            SetGains(preset.Gains);
+            Log.Info($"settings: EqPreset = {value}");
+        }
+    }
+
+    private double[] Gains()
+    {
+        var g = _s.EqualizerGains ?? [];
+        return PlayerEngine.EqualizerBands.Select((_, i) => i < g.Length ? g[i] : 0).ToArray();
+    }
+
+    private void SetGains(double[] gains)
+    {
+        _s.EqualizerGains = gains;
+        _player.ApplyEqualizer();
+        _shell.SaveSettings();
+        foreach (var band in EqBands) band.Refresh();
+        OnPropertyChanged(nameof(EqPreset));
+    }
+
+    /// <summary>One band of the equalizer (a slider).</summary>
+    public sealed class EqBand(SettingsViewModel owner, int index, string label) : ObservableObject
+    {
+        public string Label { get; } = label;
+
+        public double Gain
+        {
+            get => owner.Gains()[index];
+            set
+            {
+                value = Math.Clamp(Math.Round(value), -PlayerEngine.EqualizerMaxGain, PlayerEngine.EqualizerMaxGain);
+                var gains = owner.Gains();
+                if (owner._disposed || gains[index] == value) return;
+                gains[index] = value;
+                owner.SetGains(gains);
+            }
+        }
+
+        public string GainText => Gain.ToString("+0;-0;0", Inv);
+
+        public void Refresh()
+        {
+            OnPropertyChanged(nameof(Gain));
+            OnPropertyChanged(nameof(GainText));
+        }
     }
 
     // =====================================================================

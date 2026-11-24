@@ -246,6 +246,12 @@ public sealed class PlayerEngine : ObservableObject
         mpv.AddHook("on_preloaded", 50, OnPreloadedHook);
 
         Observe(mpv);
+        lock (_eqLock)
+        {
+            _eqWanted = _eqApplied = EqualizerFilter();
+            _eqLive = EqualizerGains();
+            if (!mpv.TrySetOption("af", _eqApplied)) Log.Warn("mpv option rejected: af=" + _eqApplied);
+        }
         mpv.Initialize();
         Log.Info($"mpv initialized: {mpv.GetPropertyString("mpv-version")} / ffmpeg {mpv.GetPropertyString("ffmpeg-version")} / api {MpvClient.ApiVersion >> 16}.{MpvClient.ApiVersion & 0xFFFF}");
 
@@ -457,6 +463,7 @@ public sealed class PlayerEngine : ObservableObject
         var mpv = _mpv;
         var path = mpv?.GetPropertyString("path");
         if (mpv == null || string.IsNullOrEmpty(path)) return;
+        SyncEqualizer(mpv);
         if (BeginGapLoad(mpv, path)) return; // reopened to fill a late video start: plays from the beginning
         if (!_settings.ResumePlayback) return;
         // Respect an explicit start position (e.g. "start=" from a playlist entry).
@@ -988,6 +995,88 @@ public sealed class PlayerEngine : ObservableObject
             if (reload) mpv.CommandAsync("playlist-play-index", "current");
             ShowOsd(FrameGenName + " 미지원", 2500);
         });
+    }
+
+    // =====================================================================
+    // Equalizer
+    // =====================================================================
+    //
+    // Ten octave bands (ffmpeg equalizer, 31 Hz to 16 kHz, +-12 dB) in one lavfi entry of mpv's af list, followed by a
+    // limiter that only acts above full scale, so boosted bands don't clip. Off = no entry. The engine owns the af list.
+    // The chain resamples to 48 kHz first: a band above half the sample rate makes ffmpeg's equalizer output silence
+    // (8, 22.05 and 32 kHz files have them), and an aformat list there failed to configure once the rate changed between
+    // files. mpv converts to the device's rate anyway (48 kHz for most shared-mode devices).
+    // A gain change while sound plays goes to the running filters (af-command): rebuilding the chain would interrupt the
+    // sound. The list itself catches up when the next file loads, or right away when no audio chain is running.
+
+    public static readonly int[] EqualizerBands = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+    public const double EqualizerMaxGain = 12;
+    private const string EqualizerLabel = "slueq";
+    private readonly object _eqLock = new();
+    private string _eqWanted = "";  // af list for the settings
+    private string _eqApplied = ""; // af list mpv has
+    private double[] _eqLive = [];  // gains of the running filters (UI thread)
+
+    /// <summary>The settings' gains: one per band, within range.</summary>
+    private double[] EqualizerGains()
+    {
+        var g = _settings.EqualizerGains ?? [];
+        return EqualizerBands.Select((_, i) => i < g.Length && double.IsFinite(g[i])
+            ? Math.Clamp(Math.Round(g[i], 1), -EqualizerMaxGain, EqualizerMaxGain) : 0).ToArray();
+    }
+
+    private string EqualizerFilter()
+    {
+        if (!_settings.Equalizer) return "";
+        var gains = EqualizerGains();
+        var bands = EqualizerBands.Select((f, i) => string.Create(Inv, $"equalizer@b{i}=f={f}:t=o:w=1:g={gains[i]:0.#}"));
+        return $"@{EqualizerLabel}:lavfi=[aresample=48000,{string.Join(',', bands)},alimiter=limit=1:level=false]";
+    }
+
+    /// <summary>UI thread: applies the settings' equalizer (on/off, gains).</summary>
+    public void ApplyEqualizer()
+    {
+        var mpv = _mpv;
+        if (mpv == null) return;
+        var gains = EqualizerGains();
+        var live = _eqLive;
+        lock (_eqLock)
+        {
+            _eqWanted = EqualizerFilter();
+            _eqLive = gains;
+            // Switched on or off: the chain is rebuilt.
+            if (_eqWanted.Length == 0 || _eqApplied.Length == 0 || live.Length != gains.Length)
+            {
+                SetEqualizerList(mpv);
+                return;
+            }
+        }
+        for (int i = 0; i < gains.Length; i++)
+        {
+            if (gains[i] == live[i]) continue;
+            // Fails when no audio chain is running (nothing playing, no audio track): then the list is set at once.
+            mpv.CommandAsync((err, _) => { if (err < 0) _ui.BeginInvoke(() => { lock (_eqLock) SetEqualizerList(mpv); }); },
+                "af-command", EqualizerLabel, "g", gains[i].ToString("0.#", Inv), $"equalizer@b{i}");
+        }
+    }
+
+    /// <summary>Event thread, on_load: the new file's chain is built from the settings' list.</summary>
+    private void SyncEqualizer(MpvClient mpv)
+    {
+        lock (_eqLock)
+        {
+            if (_eqWanted == _eqApplied) return;
+            if (mpv.SetProperty("af", _eqWanted) < 0) Log.Warn("equalizer: af rejected: " + _eqWanted);
+            _eqApplied = _eqWanted;
+        }
+    }
+
+    /// <summary>Call with <see cref="_eqLock"/> held.</summary>
+    private void SetEqualizerList(MpvClient mpv)
+    {
+        if (_eqWanted == _eqApplied) return;
+        mpv.CommandAsync("af", "set", _eqWanted);
+        _eqApplied = _eqWanted;
     }
 
     private void FlushPosition(bool force = false)

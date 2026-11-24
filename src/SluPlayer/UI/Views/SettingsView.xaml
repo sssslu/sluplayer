@@ -121,6 +121,43 @@
                 </StackPanel>
             </Border>
 
+            <!-- ============================== 이퀄라이저 ============================== -->
+            <TextBlock Style="{StaticResource Group}" Text="이퀄라이저" />
+            <Border Style="{StaticResource GroupCard}">
+                <StackPanel>
+                    <HeaderedContentControl Style="{StaticResource Row}" Header="사용" BorderThickness="0">
+                        <CheckBox Style="{StaticResource Switch}" IsChecked="{Binding EqualizerOn}" AutomationProperties.Name="이퀄라이저 사용" />
+                    </HeaderedContentControl>
+                    <HeaderedContentControl Style="{StaticResource Row}" Header="프리셋">
+                        <ComboBox Style="{StaticResource Choice}" ItemsSource="{Binding EqPresetChoices}" SelectedValue="{Binding EqPreset}"
+                                  IsEnabled="{Binding EqualizerOn}" AutomationProperties.Name="이퀄라이저 프리셋" />
+                    </HeaderedContentControl>
+                    <Border BorderBrush="{StaticResource Brush.Border}" BorderThickness="0,1,0,0" Padding="0,12,0,14">
+                        <ItemsControl ItemsSource="{Binding EqBands}" IsEnabled="{Binding EqualizerOn}" Focusable="False">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <UniformGrid Rows="1" />
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel HorizontalAlignment="Center">
+                                        <TextBlock HorizontalAlignment="Center" FontSize="{StaticResource FontSize.Small}"
+                                                   Foreground="{StaticResource Brush.TextSecondary}" Typography.NumeralAlignment="Tabular"
+                                                   Text="{Binding GainText}" />
+                                        <Slider Style="{StaticResource Slider.Vertical}" Height="120" Margin="0,6" HorizontalAlignment="Center"
+                                                Minimum="-12" Maximum="12" SmallChange="1" LargeChange="3" TickFrequency="1" IsSnapToTickEnabled="True"
+                                                Value="{Binding Gain}" AutomationProperties.Name="{Binding Label, StringFormat={}{0}Hz}" />
+                                        <TextBlock HorizontalAlignment="Center" FontSize="{StaticResource FontSize.Small}"
+                                                   Foreground="{StaticResource Brush.TextSecondary}" Text="{Binding Label}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </Border>
+                </StackPanel>
+            </Border>
+
             <!-- ============================== 다운로드 ============================== -->
             <TextBlock Style="{StaticResource Group}" Text="다운로드" />
             <Border Style="{StaticResource GroupCard}">

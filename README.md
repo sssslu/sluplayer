@@ -46,6 +46,7 @@ PowerShell에서 `(Get-FileHash .\SluPlayer-Setup-<버전>.exe).Hash`를 실행�
 
 - **재생**: MP4, MKV, AVI, MOV, WebM, TS/M2TS, FLV, WMV 등. H.264, HEVC, AV1, VP9 등. 4K, 10비트, HDR10(Windows HDR이 켜져 있으면 HDR 출력, 꺼져 있으면 톤 매핑)
 - **음악**: MP3, FLAC, M4A, Opus, OGG, WAV 등. 앨범 커버 표시
+- **이퀄라이저**: 설정 → 이퀄라이저. 10밴드(31Hz~16kHz, ±12dB), 프리셋(저음 강조, 고음 강조, 목소리, V자)
 - **GPU 가속**: Direct3D 11 렌더링 + 하드웨어 디코딩(d3d11va, NVDEC) 자동. GPU가 두 개면 고성능 GPU 사용
 - **프레임 생성**: 우클릭 → **프레임 생성**. 30fps 이하 영상의 중간 프레임을 그래픽 카드(RIFE)로 만들어 60fps 안팎으로 재생한다
 - **RTX 업스케일**: 우클릭 → **RTX 업스케일**. 화면보다 작은 영상을 NVIDIA RTX Video Super Resolution으로 키운다(RTX 그래픽 카드 전용)

@@ -131,7 +131,7 @@ public partial class MainWindow
 
     /// <summary>
     /// Command-line control of a running instance (used by scripts/tests): --key=Ctrl+Right, --fullscreen,
-    /// --windowed, --player, --page=download|online|settings, --controls, --menu, --seek=SECONDS, --upscale and --framegen (toggles),
+    /// --windowed, --player, --page=download|online|settings, --controls, --menu, --seek=SECONDS, --upscale and --framegen (toggles), --eq=on|off|g1,...,g10,
     /// --dump-state=FILE, --quit.
     /// </summary>
     public void ExecuteCommandArg(string arg)
@@ -174,6 +174,18 @@ public partial class MainWindow
                 _player.ToggleFrameGen();
                 SaveSettings();
                 break;
+            case "eq":
+                // --eq=on | off | ten gains in dB ("3,2,0,...")
+                if (value is "on" or "off") _player.Settings.Equalizer = value == "on";
+                else
+                {
+                    var gains = value.Split(',').Select(g => double.TryParse(g, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 0).ToArray();
+                    if (gains.Length == PlayerEngine.EqualizerBands.Length) _player.Settings.EqualizerGains = gains;
+                }
+                _player.ApplyEqualizer();
+                SaveSettings();
+                break;
             case "dump-state" when value.Length > 0:
                 DumpState(value);
                 break;
@@ -207,6 +219,7 @@ public partial class MainWindow
             ["frameGen"] = p.IsFrameGenOn,
             ["canFrameGen"] = p.CanFrameGen,
             ["videoFilters"] = p.GetRaw("vf"),
+            ["audioFilters"] = p.GetRaw("af"),
             ["filteredFps"] = p.GetRaw("estimated-vf-fps"),
             ["droppedFrames"] = p.GetRaw("frame-drop-count"),
             ["videoCodec"] = p.GetRaw("video-codec"),

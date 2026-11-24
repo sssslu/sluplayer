@@ -909,6 +909,38 @@
 
     <Style TargetType="{x:Type Slider}" BasedOn="{StaticResource Slider.Default}" />
 
+    <!-- Vertical slider for values around a centre (equalizer bands): track, centre mark, thumb. -->
+    <ControlTemplate x:Key="Slider.Template.Vertical" TargetType="{x:Type Slider}">
+        <Grid x:Name="Root" Background="Transparent" SnapsToDevicePixels="True">
+            <Border Width="4" CornerRadius="2" HorizontalAlignment="Center" Margin="0,7" Background="{TemplateBinding Background}" />
+            <Border Width="12" Height="2" HorizontalAlignment="Center" VerticalAlignment="Center"
+                    Background="{StaticResource Brush.TextTertiary}" />
+            <Track x:Name="PART_Track" Orientation="Vertical">
+                <Track.DecreaseRepeatButton>
+                    <RepeatButton Command="{x:Static Slider.DecreaseLarge}" Style="{StaticResource Slider.Repeat.Transparent}" />
+                </Track.DecreaseRepeatButton>
+                <Track.IncreaseRepeatButton>
+                    <RepeatButton Command="{x:Static Slider.IncreaseLarge}" Style="{StaticResource Slider.Repeat.Transparent}" />
+                </Track.IncreaseRepeatButton>
+                <Track.Thumb>
+                    <Thumb x:Name="Thumb" Style="{StaticResource Slider.Thumb.Default}" Background="{TemplateBinding Foreground}" />
+                </Track.Thumb>
+            </Track>
+        </Grid>
+        <ControlTemplate.Triggers>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Root" Property="Opacity" Value="0.45" />
+            </Trigger>
+        </ControlTemplate.Triggers>
+    </ControlTemplate>
+
+    <Style x:Key="Slider.Vertical" TargetType="{x:Type Slider}" BasedOn="{StaticResource Slider.Default}">
+        <Setter Property="Orientation" Value="Vertical" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="Width" Value="24" />
+        <Setter Property="Template" Value="{StaticResource Slider.Template.Vertical}" />
+    </Style>
+
     <Style x:Key="Slider.Volume" TargetType="{x:Type Slider}">
         <Setter Property="Width" Value="100" />
         <Setter Property="Height" Value="24" />
