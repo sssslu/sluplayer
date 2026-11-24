@@ -10,7 +10,7 @@
 
 ### **[최신 버전 받기 (Releases)](https://github.com/sssslu/sluplayer/releases/latest)**
 
-최신 버전 **1.3.0**: 프레임 생성 추가, RTX 업스케일 화질 개선. [변경 사항](https://github.com/sssslu/sluplayer/releases/tag/v1.3.0)
+최신 버전 **1.4.0**: 이퀄라이저 추가. [변경 사항](https://github.com/sssslu/sluplayer/releases/tag/v1.4.0)
 
 | 파일 | 설명 |
 |---|---|
