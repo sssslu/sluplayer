@@ -428,6 +428,10 @@ namespace SluPlayer.Setup
                 if (!TryDelete(path)) leftovers.Add(path);
             }
             foreach (var lnk in manifest.Shortcuts) TryDeleteShortcut(lnk);
+            // Replaced files of a self-update the app has not started again since (AppUpdater).
+            var replaced = Path.Combine(installDir, "update.old");
+            if (Directory.Exists(replaced))
+                foreach (var f in Directory.GetFiles(replaced)) if (!TryDelete(f)) leftovers.Add(f);
 
             try
             {

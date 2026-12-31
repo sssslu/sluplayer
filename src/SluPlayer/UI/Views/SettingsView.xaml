@@ -200,9 +200,14 @@
             <!-- ============================== 정보 ============================== -->
             <TextBlock Style="{StaticResource Group}" Text="정보" />
             <Border Style="{StaticResource GroupCard}">
-                <HeaderedContentControl Style="{StaticResource Row}" Header="버전" BorderThickness="0">
-                    <TextBlock Style="{StaticResource Status}" Margin="0" Text="{Binding AppVersion}" AutomationProperties.Name="{Binding AppVersion, StringFormat='버전 {0}'}" />
-                </HeaderedContentControl>
+                <StackPanel>
+                    <HeaderedContentControl Style="{StaticResource Row}" Header="버전" BorderThickness="0">
+                        <TextBlock Style="{StaticResource Status}" Margin="0" Text="{Binding AppVersion, Mode=OneWay}" AutomationProperties.Name="{Binding AppVersion, StringFormat='버전 {0}'}" />
+                    </HeaderedContentControl>
+                    <HeaderedContentControl Style="{StaticResource Row}" Header="자동 업데이트">
+                        <CheckBox Style="{StaticResource Switch}" IsChecked="{Binding AutoUpdate}" AutomationProperties.Name="자동 업데이트" />
+                    </HeaderedContentControl>
+                </StackPanel>
             </Border>
         </StackPanel>
     </ScrollViewer>

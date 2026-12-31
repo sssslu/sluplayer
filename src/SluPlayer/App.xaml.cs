@@ -83,6 +83,7 @@ public partial class App : Application
         try
         {
             window.Show();
+            AppUpdater.Start(settings.AutoUpdate, () => Dispatcher.BeginInvoke(() => window.ShowToast("업데이트됨: " + AppUpdater.CurrentVersion)));
         }
         catch (Exception ex)
         {
@@ -98,12 +99,14 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        _single?.Dispose();
         if (!_forwarded)
         {
             Log.Info("exit");
+            // Ends the process when it installs something. The single-instance mutex is held until then.
+            if (e.ApplicationExitCode == 0 && SettingsService.Current.AutoUpdate) AppUpdater.InstallAtExit();
             Log.Flush();
         }
+        _single?.Dispose();
         base.OnExit(e);
     }
 

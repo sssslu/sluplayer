@@ -386,7 +386,16 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     // 정보
     // =====================================================================
 
-    public string AppVersion { get; } = GetAppVersion();
+    public string AppVersion => GetAppVersion() + (AppUpdater.ReadyVersion is { } v && _s.AutoUpdate ? $" · {v} 종료 시 적용" : "");
+
+    public bool AutoUpdate
+    {
+        get => _s.AutoUpdate;
+        set
+        {
+            if (Set(_s.AutoUpdate, value, v => _s.AutoUpdate = v)) OnPropertyChanged(nameof(AppVersion));
+        }
+    }
 
     private static string GetAppVersion()
     {

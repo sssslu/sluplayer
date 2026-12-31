@@ -326,6 +326,15 @@ if (Test-Path -LiteralPath $readmeMd) {
     Write-Warning 'README.md not found; README.txt was not written.'
 }
 
+# files.txt: "sha256 size path" of every file. The app's updater compares it with the next release's list and
+# downloads only what differs (src\SluPlayer\Services\AppUpdater.cs). Also a release asset of its own.
+$listBase = [IO.Path]::GetFullPath($stageApp).TrimEnd([char]92) + [char]92
+$listLines = foreach ($f in Get-ChildItem -LiteralPath $stageApp -Recurse -File | Sort-Object FullName) {
+    '{0} {1} {2}' -f (Get-Sha256 $f.FullName), $f.Length, $f.FullName.Substring($listBase.Length).Replace([char]92, [char]47)
+}
+$listText = ($listLines -join "`n") + "`n"
+[IO.File]::WriteAllText((Join-Path $stageApp 'files.txt'), $listText, (New-Object Text.UTF8Encoding($false)))
+
 # Sanity checks on the assembled folder.
 $mustExist = @('SluPlayer.exe', 'libmpv-2.dll', 'vulkan\vulkan-1.dll', 'tools\yt-dlp\yt-dlp.exe', 'tools\yt-dlp\_internal', 'tools\deno.exe',
     'tools\ffmpeg.exe', 'tools\ffprobe.exe', 'licenses\THIRD-PARTY-NOTICES.txt',
@@ -351,6 +360,7 @@ if (-not $SkipZip) {
     Move-Item -LiteralPath $zipTmp -Destination $zipPath -Force
     $zipSha = Get-Sha256 $zipPath
     [IO.File]::WriteAllText("$zipPath.sha256", "$zipSha *$zipName`r`n", (New-Object Text.UTF8Encoding($false)))
+    [IO.File]::WriteAllText((Join-Path $OutDir "SluPlayer-$Version-files.txt"), $listText, (New-Object Text.UTF8Encoding($false)))
 }
 
 Write-Step "updating $DistApp"
