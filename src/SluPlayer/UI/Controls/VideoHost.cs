@@ -20,6 +20,7 @@ public sealed class VideoHost : HwndHost
     /// <summary>The HWND to give mpv as <c>wid</c>; 0 until the host is built.</summary>
     public nint VideoHwnd => _hwnd;
 
+    /// <summary>The window exists; raised while WPF is still building the window tree.</summary>
     public event EventHandler? HwndCreated;
 
     public VideoHost()
@@ -38,7 +39,7 @@ public sealed class VideoHost : HwndHost
             0, 0, Math.Max(1, (int)ActualWidth), Math.Max(1, (int)ActualHeight),
             hwndParent.Handle, 0, Win32.GetModuleHandle(null), 0);
         if (_hwnd == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateWindowEx failed for the video host");
-        Dispatcher.BeginInvoke(() => HwndCreated?.Invoke(this, EventArgs.Empty));
+        HwndCreated?.Invoke(this, EventArgs.Empty);
         return new HandleRef(this, _hwnd);
     }
 
@@ -59,13 +60,19 @@ public sealed class VideoHost : HwndHost
         return base.WndProc(hwnd, msg, wParam, lParam, ref handled);
     }
 
-    /// <summary>mpv disables its own child window; enforce it in case a build doesn't.</summary>
-    public void EnsureChildrenDisabled()
+    /// <summary>
+    /// Call once mpv has made its window. mpv disables it: enforce that in case a build doesn't. And mpv keeps it at this
+    /// window's size from a moment after creating it: a change that fell in between is made up for.
+    /// </summary>
+    public void CheckChildren()
     {
-        if (_hwnd == 0) return;
+        if (_hwnd == 0 || !Win32.GetClientRect(_hwnd, out var host)) return;
         Win32.EnumChildWindows(_hwnd, (child, _) =>
         {
             if (Win32.IsWindowEnabled(child)) Win32.EnableWindow(child, false);
+            if (Win32.GetClientRect(child, out var r) && (r.Width != host.Width || r.Height != host.Height) && Win32.GetParent(child) == _hwnd)
+                Win32.SetWindowPos(child, 0, 0, 0, host.Width, host.Height,
+                    Win32.SWP_ASYNCWINDOWPOS | Win32.SWP_NOACTIVATE | Win32.SWP_NOZORDER | Win32.SWP_NOOWNERZORDER);
             return true;
         }, 0);
     }

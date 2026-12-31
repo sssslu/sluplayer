@@ -19,6 +19,7 @@ public sealed class SingleInstance : IDisposable
     private readonly string _pipeName = $"SluPlayer.Pipe.{Suffix}";
     private Mutex? _mutex;
     private CancellationTokenSource? _cts;
+    private Task? _server;
     private readonly object _gate = new();
     private readonly List<string[]> _backlog = new();
     private Action<string[]>? _handler;
@@ -68,9 +69,13 @@ public sealed class SingleInstance : IDisposable
             // --noactivate: then nothing the primary does for this command may take the focus from the user's app.
             if (!args.Contains("--noactivate", StringComparer.OrdinalIgnoreCase))
                 Win32.AllowSetForegroundWindow(-1 /* ASFW_ANY */);
-            var payload = JsonSerializer.SerializeToUtf8Bytes(args);
-            client.Write(payload, 0, payload.Length);
-            client.Flush();
+            // A JSON array, written without JsonSerializer: its reflection would take longer than the rest of this process.
+            using (var json = new Utf8JsonWriter(client))
+            {
+                json.WriteStartArray();
+                foreach (var arg in args) json.WriteStringValue(arg);
+                json.WriteEndArray();
+            }
             return true;
         }
         catch (Exception ex)
@@ -84,7 +89,7 @@ public sealed class SingleInstance : IDisposable
     {
         _cts = new CancellationTokenSource();
         var token = _cts.Token;
-        _ = Task.Run(async () =>
+        _server = Task.Run(async () =>
         {
             while (!token.IsCancellationRequested)
             {
@@ -94,9 +99,9 @@ public sealed class SingleInstance : IDisposable
                         PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
                     await server.WaitForConnectionAsync(token).ConfigureAwait(false);
                     using var ms = new MemoryStream();
-                    await server.CopyToAsync(ms, token).ConfigureAwait(false);
-                    var args = JsonSerializer.Deserialize<string[]>(ms.ToArray()) ?? Array.Empty<string>();
-                    Deliver(args);
+                    await server.CopyToAsync(ms, CancellationToken.None).ConfigureAwait(false); // its sender counts on it now
+                    using var json = JsonDocument.Parse(ms.ToArray());
+                    Deliver(json.RootElement.EnumerateArray().Select(a => a.GetString() ?? "").ToArray());
                 }
                 catch (OperationCanceledException) { break; }
                 catch (Exception ex)
@@ -108,9 +113,15 @@ public sealed class SingleInstance : IDisposable
         }, token);
     }
 
+    /// <summary>Stops listening. What a process has already begun to send still reaches the handler.</summary>
     public void Dispose()
     {
-        try { _cts?.Cancel(); } catch { }
+        try
+        {
+            _cts?.Cancel();
+            _server?.Wait(500);
+        }
+        catch { }
         try { _mutex?.ReleaseMutex(); } catch { }
         _mutex?.Dispose();
     }

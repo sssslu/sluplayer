@@ -328,6 +328,9 @@ if (Test-Path -LiteralPath $readmeMd) {
 
 # files.txt: "sha256 size path" of every file. The app's updater compares it with the next release's list and
 # downloads only what differs (src\SluPlayer\Services\AppUpdater.cs). Also a release asset of its own.
+# Installed copies can only read what they know: keep the tag vX.Y.Z, the asset names SluPlayer-<v>-files.txt and
+# SluPlayer-<v>-win-x64.zip, the top folder SluPlayer/, stored or deflated entries and a zip directory under 128 KB.
+# Never replace the assets of a published version.
 $listBase = [IO.Path]::GetFullPath($stageApp).TrimEnd([char]92) + [char]92
 $listLines = foreach ($f in Get-ChildItem -LiteralPath $stageApp -Recurse -File | Sort-Object FullName) {
     '{0} {1} {2}' -f (Get-Sha256 $f.FullName), $f.Length, $f.FullName.Substring($listBase.Length).Replace([char]92, [char]47)
@@ -339,10 +342,11 @@ $listText = ($listLines -join "`n") + "`n"
 $mustExist = @('SluPlayer.exe', 'libmpv-2.dll', 'vulkan\vulkan-1.dll', 'tools\yt-dlp\yt-dlp.exe', 'tools\yt-dlp\_internal', 'tools\deno.exe',
     'tools\ffmpeg.exe', 'tools\ffprobe.exe', 'licenses\THIRD-PARTY-NOTICES.txt',
     'framegen\framegen.vpy', 'framegen\python314._pth', 'framegen\python.exe', 'framegen\python3.dll', 'framegen\python314.zip',
-    'framegen\Lib\site-packages\vapoursynth\vapoursynth.pyd', 'framegen\rife\rife-v4.15_lite_ensembleFalse\flownet.param')
+    'framegen\Lib\site-packages\vapoursynth\vapoursynth.pyd', 'framegen\rife\rife-v4.15_lite_ensembleFalse\flownet.param',
+    'framegen\rife\rife-v4-empty\flownet.param')
 foreach ($m in $mustExist) { if (-not (Test-Path -LiteralPath (Join-Path $stageApp $m))) { throw "Release folder is missing $m" } }
 foreach ($k in $vendorFiles.Keys) {
-    $copy = Get-ChildItem -LiteralPath $stageApp -Recurse -File -Filter $k | Select-Object -First 1
+    $copy = Get-ChildItem -LiteralPath $stageApp -Recurse -File -Filter $k | Where-Object { $_.Directory.Name -ne 'rife-v4-empty' } | Select-Object -First 1
     if ((Get-Item -LiteralPath $vendorFiles[$k]).Length -ne $copy.Length) { throw "Copy of $k differs in size from the vendor file" }
 }
 

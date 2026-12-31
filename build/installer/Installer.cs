@@ -431,7 +431,9 @@ namespace SluPlayer.Setup
             // Replaced files of a self-update the app has not started again since (AppUpdater).
             var replaced = Path.Combine(installDir, "update.old");
             if (Directory.Exists(replaced))
-                foreach (var f in Directory.GetFiles(replaced)) if (!TryDelete(f)) leftovers.Add(f);
+                foreach (var f in Directory.GetFiles(replaced, "*", SearchOption.AllDirectories)) if (!TryDelete(f)) leftovers.Add(f);
+            // A downloaded version it has not installed yet.
+            try { Directory.Delete(Path.Combine(installDir, "update.new"), true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
 
             try
             {

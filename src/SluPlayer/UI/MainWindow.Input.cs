@@ -243,7 +243,7 @@ public partial class MainWindow
             ["onTop"] = Topmost,
             ["windowTitle"] = Title,
             ["surfaceMessage"] = SurfaceMessage,
-            ["idlePanel"] = IdlePanel.Visibility == Visibility.Visible,
+            ["idlePanel"] = IdleHost.Visibility == Visibility.Visible,
             ["playlistPanel"] = IsPlaylistPanelOpen,
             ["downloadWindow"] = _downloadWindow?.IsVisible == true,
             ["settingsWindow"] = _settingsWindow?.IsVisible == true,
@@ -258,12 +258,16 @@ public partial class MainWindow
 
     public void OpenScreenshotFolder()
     {
-        try
+        var dir = _settings.ScreenshotDir;
+        Task.Run(() =>
         {
-            Directory.CreateDirectory(_settings.ScreenshotDir);
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{_settings.ScreenshotDir}\"") { UseShellExecute = true });
-        }
-        catch (Exception ex) { Services.Log.Warn("open screenshot folder: " + ex.Message); }
+            try
+            {
+                Directory.CreateDirectory(dir);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+            }
+            catch (Exception ex) { Services.Log.Warn("open screenshot folder: " + ex.Message); }
+        });
     }
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
@@ -343,8 +347,12 @@ public partial class MainWindow
         var pos = e.GetPosition(VideoSurface);
         // Windows sends synthetic moves (e.g. when windows appear); only react to real movement.
         bool moved = double.IsNaN(_lastMovePos.X) || Math.Abs(pos.X - _lastMovePos.X) > 2 || Math.Abs(pos.Y - _lastMovePos.Y) > 2;
-        _lastMovePos = pos;
-        if (moved) NoteActivity(showControls: true);
+        // From the last position that counted: small steps of a slow hand or a fast mouse add up.
+        if (moved)
+        {
+            _lastMovePos = pos;
+            NoteActivity(showControls: true);
+        }
 
         if (_leftDown && !_dragMoved && e.LeftButton == MouseButtonState.Pressed && !_isFullscreen && WindowState == WindowState.Normal)
         {
@@ -372,7 +380,6 @@ public partial class MainWindow
         if (e.ClickCount >= 2)
         {
             _leftDown = false;
-            ToggleFullscreen();
             if (_eofClickTimer?.IsEnabled == true)
             {
                 // The first click was going to restart a finished video: cancel that instead of undoing it.
@@ -384,6 +391,7 @@ public partial class MainWindow
                 _player.PlayPause();
             }
             _lastClickPauseTick = 0;
+            ToggleFullscreen(); // last: it takes a moment
             e.Handled = true;
             return;
         }

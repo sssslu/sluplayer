@@ -31,9 +31,11 @@ public sealed class PlayerEngine : ObservableObject
     private double _latestTimePos;
     private int _timePosDirty;
     private string? _loadedPath;
-    private double _resumedAt;
+    private string? _loadPath;  // event thread: the file being loaded
+    private double _resumedAt;  // event thread: where it resumes; 0 = from the beginning, or the user went elsewhere before its first frame
+    private bool _startsAtKeyframe; // event thread: exact seeking is off until its first frame (OnPreloadedHook)
+    private const int HistorySeconds = 30;
     private DateTime _lastHistoryWrite;
-    private bool _firstRestartPending;
     private string? _lastStreamError;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, string> _entryPaths = new();
 
@@ -54,6 +56,10 @@ public sealed class PlayerEngine : ObservableObject
         _positionTimer.Tick += (_, _) => FlushPosition();
         // Shuffle is a mode: new playlists are shuffled while it is on, across restarts too.
         _isShuffled = settings.Shuffle;
+        // What mpv is about to start with: its first reports are no changes then (a change is saved to disk).
+        _volume = settings.Volume;
+        _isMuted = settings.Muted;
+        _loop = settings.LoopMode switch { "file" => LoopMode.File, "playlist" => LoopMode.Playlist, _ => LoopMode.None };
     }
 
     public MpvClient? Mpv => _mpv;
@@ -89,6 +95,7 @@ public sealed class PlayerEngine : ObservableObject
 
     private double _duration;
     public double Duration { get => _duration; private set { if (SetProperty(ref _duration, value)) OnPropertyChanged(nameof(IsSeekable)); } }
+    private bool _durationGrows; // the end is not known: Duration is only what mpv has read so far
 
     private bool _seekable = true;
     public bool IsSeekable => _seekable && _duration > 0;
@@ -118,12 +125,10 @@ public sealed class PlayerEngine : ObservableObject
     private int _videoHeight;
     public int VideoHeight { get => _videoHeight; private set => SetProperty(ref _videoHeight, value); }
 
-    private int _sourceWidth;
+    private int _sourceWidth, _sourceHeight; // SetSourceSize
     /// <summary>Display width of the decoded video (aspect + rotation applied).</summary>
-    public int SourceWidth { get => _sourceWidth; private set => SetProperty(ref _sourceWidth, value); }
-
-    private int _sourceHeight;
-    public int SourceHeight { get => _sourceHeight; private set => SetProperty(ref _sourceHeight, value); }
+    public int SourceWidth => _sourceWidth;
+    public int SourceHeight => _sourceHeight;
 
     private bool _hasVideo;
     /// <summary>True when a real (non cover-art) video track is playing.</summary>
@@ -220,23 +225,44 @@ public sealed class PlayerEngine : ObservableObject
         mpv.LogMessage += OnMpvLog;
         mpv.RequestLogMessages("info");
 
-        mpv.StartFile += _ => _ui.BeginInvoke(OnStartFile);
+        // These run on mpv's event thread, and all synchronous reads belong there: a read waits until mpv's core is free,
+        // and the core is busy for a tenth of a second and more when a file opens (audio device, decoder, video output).
+        mpv.StartFile += _ =>
+        {
+            _firstRestart = true;
+            if (!_mediaControls)
+            {
+                // Media keys and Windows' media flyout, which takes a while to set up: not before there is something to
+                // play. Later than this would be too late, mpv would not tell it this file's title any more.
+                _mediaControls = true;
+                mpv.SetPropertyAsync("media-controls", true);
+            }
+            _ui.BeginInvoke(OnStartFile);
+        };
         // Whichever comes first, both follow the shuffle that mpv's playback loop does when it starts.
-        mpv.Idle += () => _coreStarted.TrySetResult();
-        mpv.StartFile += _ => _coreStarted.TrySetResult();
-        mpv.FileLoaded += () => _ui.BeginInvoke(OnFileLoaded);
+        mpv.Idle += () => OnCoreStarted(mpv);
+        mpv.StartFile += _ => OnCoreStarted(mpv);
+        mpv.FileLoaded += () =>
+        {
+            var path = _loadPath;
+            double resumedAt = _resumedAt;
+            _ui.BeginInvoke(() => OnFileLoaded(path, resumedAt));
+        };
         mpv.EndFile += info =>
         {
             // The entry id identifies the file even when it failed before 'path' was ever loaded.
             string? path = _entryPaths.TryGetValue(info.PlaylistEntryId, out var p) ? p : _loadedPath;
             double lastPos = Volatile.Read(ref _latestTimePos);
+            if (lastPos == 0) lastPos = _resumedAt; // skipped before its first frame
+            // Finished: already here, because with repeat on the same file is opened next (OnLoadHook).
+            if (info.Reason == MpvEndFileReason.Eof && path != null) HistoryService.Touch(path, null, 0, 0);
             _ui.BeginInvoke(() => OnEndFile(info, path, lastPos));
         };
         mpv.PlaybackRestart += () =>
         {
             // Decided on the event thread, before audio has played for long (late video start: reopen the file).
-            bool reopening = CheckVideoStartGap();
-            _ui.BeginInvoke(() => OnPlaybackRestart(reopening));
+            if (CheckVideoStartGap()) return; // the reopened file reports its start instead
+            ReportRestart(mpv);
         };
         mpv.QueueOverflow += () => _ui.BeginInvoke(ResyncAfterOverflow);
         mpv.Shutdown += () => _ui.BeginInvoke(() => MpvShutdown?.Invoke(this, EventArgs.Empty));
@@ -253,11 +279,55 @@ public sealed class PlayerEngine : ObservableObject
             if (!mpv.TrySetOption("af", _eqApplied)) Log.Warn("mpv option rejected: af=" + _eqApplied);
         }
         mpv.Initialize();
-        Log.Info($"mpv initialized: {mpv.GetPropertyString("mpv-version")} / ffmpeg {mpv.GetPropertyString("ffmpeg-version")} / api {MpvClient.ApiVersion >> 16}.{MpvClient.ApiVersion & 0xFFFF}");
+        Log.Info("mpv initialized");
 
         VolumeMax = AppSettings.MaxVolume;
         Task.Run(CleanTempPlaylists);
     }
+
+    private void OnCoreStarted(MpvClient mpv)
+    {
+        if (!_coreStarted.TrySetResult()) return;
+        Log.Info($"{mpv.GetPropertyString("mpv-version")} / ffmpeg {mpv.GetPropertyString("ffmpeg-version")} / api {MpvClient.ApiVersion >> 16}.{MpvClient.ApiVersion & 0xFFFF}");
+    }
+
+    private bool _firstRestart; // event thread: the next playback restart is the first one of its file
+    private bool _mediaControls; // event thread: switched on
+
+    /// <summary>Event thread: playback has (re)started. For the first frame of a file its video goes along.</summary>
+    private void ReportRestart(MpvClient mpv)
+    {
+        bool first = _firstRestart;
+        _firstRestart = false;
+        if (!first)
+        {
+            _ui.BeginInvoke(OnPlaybackRestart);
+            return;
+        }
+        // Property notifications trail the events: read the new file's video directly.
+        var video = mpv.GetPropertyNode("video-params");
+        var info = VideoInfo.Read(mpv, video);
+        var tracks = ReadTracks(mpv.GetPropertyNode("track-list"));
+        // Resumed at a keyframe far before the position (recordings with few of them): go there after all.
+        double resumedAt = _resumedAt;
+        bool tooEarly = resumedAt > 0 && mpv.GetPropertyDouble("time-pos") < resumedAt - 15;
+        if (_startsAtKeyframe) mpv.SetPropertyAsync("file-local-options/hr-seek", "default"); // Windows' media controls seek too
+        _startsAtKeyframe = false;
+        _ui.BeginInvoke(() =>
+        {
+            OnFirstFrame(video, info, tracks);
+            if (tooEarly && !SeekAsked()) SeekTo(resumedAt);
+        });
+    }
+
+    /// <summary>A seek of the user's is on its way.</summary>
+    private bool SeekAsked()
+    {
+        lock (_gapLock) return _seekTarget is < double.MaxValue;
+    }
+
+    private static List<MediaTrack> ReadTracks(object? trackList)
+        => (trackList as List<object?> ?? []).Select(MediaTrack.FromNode).OfType<MediaTrack>().ToList();
 
     private void OnMpvLog(MpvLogLevel level, string prefix, string text)
     {
@@ -275,7 +345,9 @@ public sealed class PlayerEngine : ObservableObject
             });
         }
         // The script failed although the runtime had started: mpv has dropped this file's video with the filter.
-        if (level <= MpvLogLevel.Error && prefix.EndsWith("vapoursynth", StringComparison.Ordinal))
+        // (A frame without a duration is reported as an error too, but delivered.)
+        if (level <= MpvLogLevel.Error && prefix.EndsWith("vapoursynth", StringComparison.Ordinal)
+            && !text.StartsWith("No PTS after filter", StringComparison.Ordinal))
             FailFrameGen(text.Trim(), reload: true);
         if (level <= MpvLogLevel.Error) Log.Error(line);
         else if (level <= MpvLogLevel.Warn) Log.Warn(line);
@@ -292,7 +364,13 @@ public sealed class PlayerEngine : ObservableObject
         On("paused-for-cache", MpvFormat.Flag, v => IsBuffering = v is true);
         On("cache-buffering-state", MpvFormat.Int64, v => BufferingPercent = (int)(v as long? ?? 0));
         On("eof-reached", MpvFormat.Flag, v => EofReached = v is true);
-        On("duration", MpvFormat.Double, v => Duration = v as double? ?? 0);
+        // Live streams and files without a stored length grow with every packet: half a second is news enough.
+        On("duration", MpvFormat.Double, v =>
+        {
+            double d = v as double? ?? 0;
+            if (Duration > 0 && d > Duration && d < Duration + 5 && !IsLoading) _durationGrows = true; // not another file's length
+            if (d < Duration || Duration == 0 || d - Duration >= 0.5) Duration = d;
+        });
         On("seekable", MpvFormat.Flag, v => { _seekable = v is not false; OnPropertyChanged(nameof(IsSeekable)); });
         On("volume", MpvFormat.Double, v => Volume = v as double? ?? Volume);
         On("volume-max", MpvFormat.Double, v => VolumeMax = v as double? ?? VolumeMax);
@@ -313,9 +391,6 @@ public sealed class PlayerEngine : ObservableObject
         On("loop-file", MpvFormat.Node, v => UpdateLoop(fileLoop: IsLoopOn(v), null));
         On("loop-playlist", MpvFormat.Node, v => UpdateLoop(null, playlistLoop: IsLoopOn(v)));
         On("metadata", MpvFormat.Node, v => Metadata = ToStringMap(v));
-        // Source display size, rotation applied.
-        On("video-params", MpvFormat.Node, v => { SetSourceSize(v); UpdateFilters(); });
-
         // ytdl_hook publishes yt-dlp's result here; keep the error to explain failed online streams.
         mpv.ObserveProperty("user-data/mpv/ytdl/json-subprocess-result", MpvFormat.Node, v =>
         {
@@ -338,8 +413,24 @@ public sealed class PlayerEngine : ObservableObject
         });
         mpv.ObserveProperty("track-list", MpvFormat.Node, v =>
         {
-            var tracks = (v as List<object?> ?? []).Select(MediaTrack.FromNode).OfType<MediaTrack>().ToList();
+            var tracks = ReadTracks(v);
             _ui.BeginInvoke(() => ApplyTracks(tracks));
+        });
+        // Dynamic HDR metadata (HDR10+, Dolby Vision) changes video-params up to once per frame: only what is used here counts.
+        // (After the two above: changes arrive in this order, and reading the rest of the video's data can take a while.)
+        string? lastVideo = "";
+        mpv.ObserveProperty("video-params", MpvFormat.Node, v =>
+        {
+            var key = VideoInfo.Key(v);
+            if (key == lastVideo) return;
+            lastVideo = key;
+            var info = VideoInfo.Read(mpv, v);
+            _ui.BeginInvoke(() =>
+            {
+                SetSourceSize(v);
+                _video = info;
+                UpdateFilters();
+            });
         });
         mpv.ObserveProperty("chapter-list", MpvFormat.Node, v =>
         {
@@ -401,8 +492,12 @@ public sealed class PlayerEngine : ObservableObject
             h = (int)(m.GetLong("dh") ?? m.GetLong("h") ?? 0);
             if ((m.GetLong("rotate") ?? 0) % 180 != 0) (w, h) = (h, w);
         }
-        SourceWidth = w;
-        SourceHeight = h;
+        if (w == _sourceWidth && h == _sourceHeight) return;
+        // Both before the first event: a width with the previous height would fit the window twice.
+        _sourceWidth = w;
+        _sourceHeight = h;
+        OnPropertyChanged(nameof(SourceWidth));
+        OnPropertyChanged(nameof(SourceHeight));
     }
 
     private static bool RangesEqual(IReadOnlyList<TimeRange> a, IReadOnlyList<TimeRange> b)
@@ -439,8 +534,26 @@ public sealed class PlayerEngine : ObservableObject
         return map;
     }
 
+    private DispatcherTimer? _trackTimer;
+    private List<MediaTrack> _pendingTracks = [];
+
     private void ApplyTracks(List<MediaTrack> tracks)
     {
+        // Between two files mpv reports an empty list, and then the next file's before anything in it is selected: the
+        // picture area would collapse (or the music view flash) at every change of file. The last picture stays instead,
+        // unless the next file takes its time.
+        _trackTimer?.Stop();
+        if (HasMedia && (HasVideo || HasAlbumArt) && !tracks.Any(t => t.IsSelected) && tracks != _pendingTracks)
+        {
+            _pendingTracks = tracks;
+            if (_trackTimer == null)
+            {
+                _trackTimer = new DispatcherTimer(DispatcherPriority.Normal, _ui) { Interval = TimeSpan.FromMilliseconds(300) };
+                _trackTimer.Tick += (_, _) => ApplyTracks(_pendingTracks);
+            }
+            _trackTimer.Start();
+            return;
+        }
         VideoTracks = tracks.Where(t => t.Type == TrackType.Video).ToList();
         AudioTracks = tracks.Where(t => t.Type == TrackType.Audio).ToList();
         SubtitleTracks = tracks.Where(t => t.Type == TrackType.Subtitle).ToList();
@@ -460,8 +573,9 @@ public sealed class PlayerEngine : ObservableObject
     private void OnLoadHook()
     {
         _resumedAt = 0;
+        _startsAtKeyframe = false;
         var mpv = _mpv;
-        var path = mpv?.GetPropertyString("path");
+        var path = _loadPath = mpv?.GetPropertyString("path");
         if (mpv == null || string.IsNullOrEmpty(path)) return;
         SyncEqualizer(mpv);
         if (BeginGapLoad(mpv, path)) return; // reopened to fill a late video start: plays from the beginning
@@ -480,18 +594,21 @@ public sealed class PlayerEngine : ObservableObject
     {
         IsLoading = true;
         QuietFrameGenWatch();
-        _firstRestartPending = true;
         EofReached = false;
         Position = 0;
         Volatile.Write(ref _latestTimePos, 0);
         BufferedRanges = [];
+        _video = null;
+        _settleTimer?.Stop();
+        _lastRelativeSeek = 0; // a key held down goes on from this file's own position
+        _durationGrows = false;
         _positionTimer.Start();
         FileStarted?.Invoke(this, EventArgs.Empty);
     }
 
-    private void OnFileLoaded()
+    private void OnFileLoaded(string? path, double resumedAt)
     {
-        _loadedPath = _mpv?.GetPropertyString("path");
+        _loadedPath = path;
         if (_siblingsPendingFor != null)
         {
             var pending = _siblingsPendingFor;
@@ -501,34 +618,39 @@ public sealed class PlayerEngine : ObservableObject
         UpdateDerived();
         if (_loadedPath != null)
         {
-            HistoryService.Touch(_loadedPath, _mpv?.GetPropertyString("media-title"),
-                _mpv?.GetPropertyDouble("duration") ?? 0, _resumedAt);
-            _lastHistoryWrite = DateTime.UtcNow;
-            _historyPos = _resumedAt;
+            HistoryService.Touch(_loadedPath, null, 0, resumedAt);
+            _lastHistoryWrite = DateTime.UtcNow.AddSeconds(1 - HistorySeconds); // title and length follow in a second
+            _historyPos = resumedAt;
         }
-        if (_resumedAt > 0)
-            ShowOsd($"이어서 재생 {Formatters.Time(_resumedAt)}", 3000);
+        if (Volatile.Read(ref _latestTimePos) == 0)
+        {
+            // The place to continue at, even if this is closed before mpv gets there.
+            Volatile.Write(ref _latestTimePos, resumedAt);
+            Position = resumedAt;
+        }
+        if (resumedAt > 0)
+            ShowOsd($"이어서 재생 {Formatters.Time(resumedAt)}", 3000);
         FileLoaded?.Invoke(this, EventArgs.Empty);
     }
 
-    private void OnPlaybackRestart(bool reopening)
+    private void OnPlaybackRestart()
     {
-        // The file is being reopened (late video start): the reopened one reports its start instead.
-        if (reopening) return;
         QuietFrameGenWatch();
-        if (_firstRestartPending)
-        {
-            _firstRestartPending = false;
-            IsLoading = false;
-            // Property notifications trail the events: read the new file's video size directly.
-            SetSourceSize(_mpv?.GetPropertyNode("video-params"));
-            UpdateFilters();
-            UpdateDerived();
-            FlushPosition(force: true);
-            MediaReady?.Invoke(this, EventArgs.Empty);
-            return;
-        }
         FlushPosition(force: true);
+    }
+
+    /// <summary>The first frame of a file is up; the parameters describe it.</summary>
+    private void OnFirstFrame(object? videoParams, VideoInfo? video, List<MediaTrack> tracks)
+    {
+        QuietFrameGenWatch();
+        IsLoading = false;
+        SetSourceSize(videoParams);
+        ApplyTracks(tracks);
+        _video = video;
+        UpdateFilters();
+        UpdateDerived();
+        FlushPosition(force: true);
+        MediaReady?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnEndFile(MpvEndFileInfo info, string? path, double lastPos)
@@ -537,7 +659,7 @@ public sealed class PlayerEngine : ObservableObject
         bool wasLoaded = path != null && _loadedPath != null && SamePath(path, _loadedPath);
         if (wasLoaded && info.Reason is MpvEndFileReason.Eof or MpvEndFileReason.Stop or MpvEndFileReason.Quit)
         {
-            // Finished files restart from the beginning next time.
+            // Finished files restart from the beginning next time (again: a late periodic write may have come between).
             double pos = info.Reason == MpvEndFileReason.Eof ? 0 : lastPos;
             HistoryService.Touch(path!, null, 0, pos);
         }
@@ -565,7 +687,6 @@ public sealed class PlayerEngine : ObservableObject
         var path = mpv.GetPropertyString("path");
         if (path != null && mpv.GetPropertyDouble("time-pos") != null)
         {
-            _firstRestartPending = false;
             IsLoading = false;
             _loadedPath ??= path;
             SetSourceSize(mpv.GetPropertyNode("video-params"));
@@ -632,7 +753,10 @@ public sealed class PlayerEngine : ObservableObject
             _gapRestarted = true;
             target = _seekTarget;
             _seekTarget = null;
-            if (_gapReopening || first && _gapFilling) return false;
+            // The user went elsewhere before the first frame: neither a late start nor a place to resume at.
+            bool asked = target is < double.MaxValue;
+            if (asked) _resumedAt = 0;
+            if (_gapReopening || first && (_gapFilling || asked)) return false;
             // A later restart is a seek. It went into the gap when this engine asked for a position before the first
             // frame; a seek of mpv's own (loop-file) when it landed on that frame (read a little after it started).
             if (!first && (_gapPath == null || (target is { } t ? t >= _gapStart : pos > _gapStart + GapLandSlack))) return false;
@@ -653,7 +777,7 @@ public sealed class PlayerEngine : ObservableObject
         {
             if (err >= 0) return;
             lock (_gapLock) _gapReopening = false;
-            _ui.BeginInvoke(() => OnPlaybackRestart(false));
+            ReportRestart(mpv);
         }, "playlist-play-index", "current");
         return true;
     }
@@ -673,6 +797,8 @@ public sealed class PlayerEngine : ObservableObject
     /// </summary>
     private void NoteSeek(double target)
     {
+        QuietFrameGenWatch();
+        _settleTimer?.Stop();
         lock (_gapLock)
         {
             _seekTarget = target;
@@ -745,8 +871,7 @@ public sealed class PlayerEngine : ObservableObject
     private const double FrameGenBudget = 90e6;
     private const long MinUpscalePixels = 480 * 360;
     private const double MinUpscale = 1.2, MaxUpscale = 2;
-    private static readonly bool HasRtx = GpuInfo.RenderAdapter is { VendorId: GpuInfo.VendorNvidia } gpu
-                                          && gpu.Name.Contains("RTX", StringComparison.OrdinalIgnoreCase);
+    private static readonly bool HasRtx = GpuInfo.HasRtx;
     private nint _wid;
 
     /// <summary>A frame generation filter: the frame rate factor, the size limit (the screen, as the unrotated video
@@ -764,26 +889,40 @@ public sealed class PlayerEngine : ObservableObject
     private long _fgDrops = -1;           // mpv's dropped-frame count at the last sample
     private double _fgPos;                // playback position at the last sample
     private int _fgLate;                  // samples in a row that dropped too many frames
+    private bool _fgHoldsDevice;          // FrameGenRuntime.HoldDevice was asked for
 
     public bool CanFrameGen => FrameGenRuntime.IsAvailable && !_frameGenFailed;
     public bool IsFrameGenOn => _settings.FrameGen;
     public bool CanUpscale => HasRtx && !_upscaleFailed;
     public bool IsUpscaleOn => _settings.Upscale;
 
-    public void ToggleFrameGen()
+    public async void ToggleFrameGen()
     {
         var mpv = _mpv;
         if (mpv == null || !CanFrameGen) return;
-        _settings.FrameGen = !_settings.FrameGen;
+        bool on = _settings.FrameGen = !_settings.FrameGen;
         Volatile.Write(ref _frameGenTooMuch, double.MaxValue); // a fresh try
+        if (on)
+        {
+            // Half a second the first time: not on this thread.
+            await Task.Run(() => FrameGenRuntime.TryStart(out _));
+            if (_mpv != mpv || _settings.FrameGen != on) return;
+        }
+        else _ = ReleaseDevice();
         UpdateFilters();
         int factor;
         lock (_gapLock) factor = _frameGen.Factor;
-        double fps = mpv.GetPropertyDouble("container-fps") ?? 0;
+        double fps = _video?.Fps ?? 0;
         ShowOsd(!_settings.FrameGen ? FrameGenName + " 끔"
             : factor > 0 ? string.Create(Inv, $"{FrameGenName} 켬 ({Math.Round(fps * factor)}fps)")
             : !HasVideo ? FrameGenName + " 켬"
             : FrameGenName + " 켬 (이 영상 해당 없음)", 2000);
+    }
+
+    private Task ReleaseDevice()
+    {
+        _fgHoldsDevice = false;
+        return Task.Run(() => FrameGenRuntime.HoldDevice(_mpv != null && _settings.FrameGen && CanFrameGen)); // on again meanwhile?
     }
 
     public void ToggleUpscale()
@@ -799,14 +938,24 @@ public sealed class PlayerEngine : ObservableObject
     }
 
     /// <summary>
-    /// Event thread, on_preloaded (tracks known, nothing decoded yet): the filters are in place before the first frame.
+    /// Event thread, on_preloaded (tracks known, nothing decoded yet): where to begin, and the filters, which are in place
+    /// before the first frame.
     /// With several video tracks they wait for the selected one to decode (<see cref="UpdateFilters"/>).
     /// </summary>
     private void OnPreloadedHook()
     {
         var mpv = _mpv;
-        if (mpv == null || !(_settings.FrameGen && CanFrameGen || _settings.Upscale && CanUpscale)) return;
+        bool filters = _settings.FrameGen && CanFrameGen || _settings.Upscale && CanUpscale;
+        if (mpv == null || !filters && _resumedAt == 0) return;
         if (mpv.GetPropertyNode("track-list") is not List<object?> tracks) return;
+        // Resume at the keyframe before the position: the exact place would first decode (and filter) everything in between
+        // unseen. Not with sound from a file of its own: that begins at the exact place, and is silent up to there.
+        if (_resumedAt > 0 && !tracks.OfType<Dictionary<string, object?>>().Any(t => t.GetString("type") == "audio" && t.GetBool("external")))
+        {
+            _startsAtKeyframe = true;
+            mpv.SetProperty("file-local-options/hr-seek", "no"); // the seeks this engine asks for name their precision themselves
+        }
+        if (!filters) return;
         var videos = tracks.OfType<Dictionary<string, object?>>()
             .Where(t => t.GetString("type") == "video" && !t.GetBool("image") && !t.GetBool("albumart")).ToList();
         if (videos.Count != 1) return;
@@ -820,24 +969,36 @@ public sealed class PlayerEngine : ObservableObject
             UpscaleFor(w, h, dw, dh, rotate, null, null), refreshSeek: false);
     }
 
+    /// <summary>The playing video as it decodes; read on the event thread (<see cref="Read"/>).</summary>
+    private sealed record VideoInfo(long W, long H, long Dw, long Dh, long Rotate, string Format, string? Gamma, bool IsImage, double Fps, bool Interlaced)
+    {
+        /// <summary>Everything the player uses of video-params, to tell a real change from new HDR metadata.</summary>
+        public static string? Key(object? videoParams) => videoParams is not Dictionary<string, object?> p ? null
+            : string.Join('|', new[] { "w", "h", "dw", "dh", "rotate", "pixelformat", "hw-pixelformat", "gamma" }.Select(k => p.GetValueOrDefault(k)));
+
+        /// <summary>
+        /// Null while nothing is decoded: before the first frame mpv only reports the container's w and h here.
+        /// </summary>
+        public static VideoInfo? Read(MpvClient mpv, object? videoParams)
+        {
+            if (videoParams is not Dictionary<string, object?> p || p.GetString("pixelformat") is not { } format) return null;
+            return new VideoInfo(p.GetLong("w") ?? 0, p.GetLong("h") ?? 0, p.GetLong("dw") ?? 0, p.GetLong("dh") ?? 0,
+                p.GetLong("rotate") ?? 0, p.GetString("hw-pixelformat") ?? format, p.GetString("gamma"),
+                mpv.GetPropertyString("current-tracks/video/image") != "no", mpv.GetPropertyDouble("container-fps") ?? 0,
+                mpv.GetPropertyString("video-frame-info/interlaced") == "yes");
+        }
+    }
+
+    private VideoInfo? _video; // UI thread; null until the file's first frame
+
     /// <summary>UI thread: the filters for the video as it decodes (size, format and frame rate are final).</summary>
     private void UpdateFilters()
     {
-        var mpv = _mpv;
-        // Before the first frame mpv only reports the container's w and h here: that is not the decoded video yet.
-        if (mpv?.GetPropertyNode("video-params") is not Dictionary<string, object?> p || p.GetString("pixelformat") is not { } format) return;
+        if (_mpv is not { } mpv || _video is not { } v) return;
         // Pictures and cover art stay as they are.
-        if (mpv.GetPropertyString("current-tracks/video/image") != "no")
-        {
-            SetFilters(mpv, default, 0, refreshSeek: IsPaused);
-            return;
-        }
-        long w = p.GetLong("w") ?? 0, h = p.GetLong("h") ?? 0, rotate = p.GetLong("rotate") ?? 0;
-        string? gamma = p.GetString("gamma");
         SetFilters(mpv,
-            FrameGenFor(mpv.GetPropertyDouble("container-fps") ?? 0, Speed, w, h, rotate, gamma,
-                mpv.GetPropertyString("video-frame-info/interlaced") == "yes"),
-            UpscaleFor(w, h, p.GetLong("dw") ?? 0, p.GetLong("dh") ?? 0, rotate, p.GetString("hw-pixelformat") ?? format, gamma),
+            v.IsImage ? default : FrameGenFor(v.Fps, Speed, v.W, v.H, v.Rotate, v.Gamma, v.Interlaced),
+            v.IsImage ? 0 : UpscaleFor(v.W, v.H, v.Dw, v.Dh, v.Rotate, v.Format, v.Gamma),
             refreshSeek: IsPaused);
     }
 
@@ -845,6 +1006,7 @@ public sealed class PlayerEngine : ObservableObject
     private FrameGen FrameGenFor(double fps, double speed, double w, double h, long rotate, string? gamma, bool interlaced)
     {
         if (!_settings.FrameGen || !CanFrameGen || w < 128 || h < 128 || gamma is "pq" or "hlg" || interlaced) return default;
+        if (w % 2 != 0 || h % 2 != 0) return default; // mpv's filter refuses those
         double shown = fps * speed; // source frames per second on screen
         if (shown < MinFrameGenFps || shown > MaxFrameGenFps || ScreenSize() is not { } screen) return default;
         int hz = Win32.GetRefreshRate(_wid);
@@ -858,7 +1020,16 @@ public sealed class PlayerEngine : ObservableObject
         double tooMuch = Math.Min(Volatile.Read(ref _frameGenTooMuch), FrameGenBudget);
         while (factor > 1 && load * (factor - 1) >= tooMuch) factor--;
         if (factor < 2) return default;
-        // The runtime must be running before its filter goes in.
+        // The runtime must be running before its filter goes in. The UI thread does not wait for that.
+        if (_ui.CheckAccess() && !FrameGenRuntime.IsStarted)
+        {
+            _ = Task.Run(() =>
+            {
+                FrameGenRuntime.TryStart(out _);
+                _ui.BeginInvoke(UpdateFilters);
+            });
+            return default;
+        }
         if (!FrameGenRuntime.TryStart(out var error))
         {
             FailFrameGen(error!, reload: false);
@@ -879,9 +1050,20 @@ public sealed class PlayerEngine : ObservableObject
         return scale < MinUpscale ? 0 : scale;
     }
 
-    /// <summary>The monitor the player is on, in physical pixels (mpv's display-width is not known before its first frame).</summary>
+    /// <summary>Minimized, nobody sees generated frames or a sharper picture: the filters go away until the window is back.</summary>
+    public void OnWindowMinimized(bool minimized)
+    {
+        // Paused, a filter change makes mpv decode the shown frame again: not worth it for going away.
+        if (!minimized || !IsPaused) UpdateFilters();
+    }
+
+    /// <summary>
+    /// The monitor the player is on, in physical pixels (mpv's display-width is not known before its first frame);
+    /// null while the window is minimized.
+    /// </summary>
     private (int Width, int Height)? ScreenSize()
     {
+        if (Win32.IsIconic(Win32.GetParent(_wid))) return null;
         var info = new Win32.MONITORINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<Win32.MONITORINFO>() };
         if (_wid == 0 || !Win32.GetMonitorInfo(Win32.MonitorFromWindow(_wid, Win32.MONITOR_DEFAULTTONEAREST), ref info)) return null;
         return info.rcMonitor.Width > 0 && info.rcMonitor.Height > 0 ? (info.rcMonitor.Width, info.rcMonitor.Height) : null;
@@ -932,6 +1114,12 @@ public sealed class PlayerEngine : ObservableObject
     {
         FrameGen gen;
         lock (_gapLock) gen = _frameGen;
+        if (gen.Factor > 0 && !IsLoading && !_fgHoldsDevice)
+        {
+            // From the first frame on: before it, this would slow the opening down.
+            _fgHoldsDevice = true;
+            Task.Run(() => FrameGenRuntime.HoldDevice(_settings.FrameGen));
+        }
         long now = DateTime.UtcNow.Ticks;
         if (gen.Factor == 0 || IsPaused || IsBuffering || IsLoading || EofReached || _mpv is not { } mpv
             || now < Interlocked.Read(ref _fgQuietUntil))
@@ -954,13 +1142,13 @@ public sealed class PlayerEngine : ObservableObject
         catch (IOException) { }
 
         long drops = mpv.GetPropertyLong("frame-drop-count") ?? 0;
-        double pos = mpv.GetPropertyDouble("time-pos") ?? 0, played = pos - _fgPos;
+        double pos = Volatile.Read(ref _latestTimePos), played = pos - _fgPos;
         long before = _fgDrops;
         _fgDrops = drops;
         _fgPos = pos;
         // Only a second of steady playback counts: mpv also drops frames when a file ends or another one starts.
         if (before < 0 || drops < before || played < 0.5 * Speed || played > 1.5 * Speed) { _fgLate = 0; return; }
-        double fps = mpv.GetPropertyDouble("container-fps") ?? 0;
+        double fps = _video?.Fps ?? 0;
         double shown = fps * Speed * gen.Factor;
         // A tenth of the frames two seconds in a row, or a third at once.
         if (drops - before < shown * 0.1) { _fgLate = 0; return; }
@@ -993,6 +1181,7 @@ public sealed class PlayerEngine : ObservableObject
                 }
             }
             if (reload) mpv.CommandAsync("playlist-play-index", "current");
+            _ = ReleaseDevice();
             ShowOsd(FrameGenName + " 미지원", 2500);
         });
     }
@@ -1084,12 +1273,15 @@ public sealed class PlayerEngine : ObservableObject
         if (_mpv == null) return;
         EndGapFillWhenPast();
         WatchFrameGen();
-        if (Interlocked.Exchange(ref _timePosDirty, 0) == 1 || force)
+        // While a key is held for seeking, the target stays (mpv is at the keyframe before it).
+        if (_settleTimer is not { IsEnabled: true } && (Interlocked.Exchange(ref _timePosDirty, 0) == 1 || force))
         {
             var p = Volatile.Read(ref _latestTimePos);
             if (Math.Abs(p - _position) >= 0.05 || force) Position = p;
         }
-        if (_loadedPath != null && !IsPaused && (DateTime.UtcNow - _lastHistoryWrite).TotalSeconds > 5)
+        // Only for a crash or a power cut: the end, another file, and the exit store the position themselves. Every time
+        // the whole file is written and flushed to disk.
+        if (_loadedPath != null && !IsPaused && (DateTime.UtcNow - _lastHistoryWrite).TotalSeconds > HistorySeconds)
         {
             _lastHistoryWrite = DateTime.UtcNow;
             HistoryService.Touch(_loadedPath, MediaTitle, Duration, Position);
@@ -1109,6 +1301,7 @@ public sealed class PlayerEngine : ObservableObject
     private Task _openQueue = Task.CompletedTask;
     private CancellationTokenSource _openCts = new(); // scans and waits belonging to the current open sequence
     private string? _siblingsPendingFor;
+    private int _openedCount;  // entries of the list opened last, with those mixed in since
     private double _historyPos; // the position this engine last stored for the loaded file
     private int _shuffleSeq;    // bumped by every shuffle toggle
     private readonly HashSet<long> _unplacedIds = new(); // entries added in their given order while shuffle was on (locked: filled on the event thread)
@@ -1132,6 +1325,7 @@ public sealed class PlayerEngine : ObservableObject
         }
         SupersedeOpens();
         ReleaseLoadedFile(pathOrUrl);
+        _openedCount = 1;
         if (MediaFormats.IsUrl(pathOrUrl)) RefreshYtdlCookiesIfChanged();
         _mpv.CommandAsync("loadfile", pathOrUrl, "replace");
         // keep-open leaves the player paused at the end of the last file; a newly opened file should play.
@@ -1147,7 +1341,8 @@ public sealed class PlayerEngine : ObservableObject
     /// Replaces (or appends to) the playlist with several items and plays the first. Folders are scanned off the
     /// UI thread; requests are applied in the order they were made.
     /// </summary>
-    public void OpenMany(IReadOnlyList<string> items, bool append = false)
+    /// <param name="mix">With <paramref name="append"/>: they belong to the list just opened (with shuffle on its order is random).</param>
+    public void OpenMany(IReadOnlyList<string> items, bool append = false, bool mix = false)
     {
         if (_mpv == null) return;
         var list = items.Where(i => !string.IsNullOrWhiteSpace(i)).Select(NormalizeInput).ToList();
@@ -1158,7 +1353,7 @@ public sealed class PlayerEngine : ObservableObject
         if (append) _appendSeq++;
         else SupersedeOpens();
         if (list.Any(MediaFormats.IsUrl)) RefreshYtdlCookiesIfChanged();
-        _ = OpenManyAsync(list, append, _openSeq, _openCts.Token);
+        _ = OpenManyAsync(list, append, mix, _openSeq, _openCts.Token);
     }
 
     /// <summary>
@@ -1192,7 +1387,7 @@ public sealed class PlayerEngine : ObservableObject
         _loadedPath = null;
     }
 
-    private async Task OpenManyAsync(List<string> items, bool append, int seq, CancellationToken cancel)
+    private async Task OpenManyAsync(List<string> items, bool append, bool mix, int seq, CancellationToken cancel)
     {
         var previous = _openQueue;
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1215,7 +1410,10 @@ public sealed class PlayerEngine : ObservableObject
                 return;
             }
             // With shuffle on, a list that is opened plays in random order; items added to the playlist keep their order.
-            var loading = LoadEntries(entries, append ? "append-play" : "replace", shuffle: !append && IsShuffled);
+            var loading = append && mix && IsShuffled
+                ? LoadEntries(entries, "insert-at-play", Random.Shared.Next(1, Math.Max(1, _openedCount) + 1)) // anywhere behind its first entry, which plays
+                : LoadEntries(entries, append ? "append-play" : "replace", shuffle: !append && IsShuffled);
+            _openedCount = entries.Count + (append ? _openedCount : 0);
             if (!append) _mpv.SetPropertyAsync("pause", false);
             await loading.WaitAsync(cancel);
         }
@@ -1251,7 +1449,7 @@ public sealed class PlayerEngine : ObservableObject
     }
 
     /// <summary>
-    /// Adds entries to mpv's playlist. <paramref name="mode"/>: replace | append | append-play | insert-at.
+    /// Adds entries to mpv's playlist. <paramref name="mode"/>: replace | append | append-play | insert-at | insert-at-play.
     /// Longer lists go through one 'loadlist' of a temporary playlist file: one async 'loadfile' per entry would
     /// overflow mpv's 1000-slot event queue for big folders, and mpv then drops events. A list to play in random order
     /// (<paramref name="shuffle"/>, only while shuffle is on) goes that way too: mpv shuffles what 'loadlist' adds (its
@@ -1265,6 +1463,7 @@ public sealed class PlayerEngine : ObservableObject
         if (mpv == null || entries.Count == 0) return Task.CompletedTask;
         bool keepOrder = IsShuffled && !shuffle;
         shuffle &= entries.Count > 1;
+        bool insert = mode.StartsWith("insert-at", StringComparison.Ordinal);
         if ((entries.Count > 16 || shuffle) && !keepOrder && entries.All(FitsTempPlaylist) && WriteTempPlaylist(entries) is { } listFile)
         {
             void Delete(int err, object? _)
@@ -1272,7 +1471,7 @@ public sealed class PlayerEngine : ObservableObject
                 if (err < 0) Log.Warn($"loadlist failed: {MpvNative.ErrorString(err)}");
                 try { File.Delete(listFile); } catch { }
             }
-            if (mode == "insert-at") mpv.CommandAsync(Delete, "loadlist", listFile, "insert-at", insertAt.ToString(Inv));
+            if (insert) mpv.CommandAsync(Delete, "loadlist", listFile, mode, insertAt.ToString(Inv));
             else mpv.CommandAsync(Delete, "loadlist", listFile, mode);
             return Task.CompletedTask;
         }
@@ -1286,8 +1485,8 @@ public sealed class PlayerEngine : ObservableObject
         // Otherwise one 'loadfile' per entry.
         var commands = new List<string[]>(entries.Count);
         for (int i = 0; i < entries.Count; i++)
-            commands.Add(mode == "insert-at"
-                ? ["loadfile", entries[i], "insert-at", (insertAt + i).ToString(Inv)]
+            commands.Add(insert
+                ? ["loadfile", entries[i], mode, (insertAt + i).ToString(Inv)]
                 : ["loadfile", entries[i], mode == "replace" && i > 0 ? "append" : mode]);
         var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int seq = _openSeq;
@@ -1447,8 +1646,7 @@ public sealed class PlayerEngine : ObservableObject
         if (EofReached && IsPaused)
         {
             // keep-open paused us on the last frame: restart from the beginning.
-            NoteSeek(0);
-            _mpv.CommandAsync("seek", "0", "absolute+exact");
+            Seek(0, 0, "absolute+exact");
             _mpv.SetPropertyAsync("pause", false);
             return;
         }
@@ -1466,32 +1664,77 @@ public sealed class PlayerEngine : ObservableObject
         _mpv.CommandAsync("stop", "keep-playlist");
     }
 
+    /// <summary>mpv takes no seek before a file is loaded; the position to count from is not known then either.</summary>
+    private bool CanSeek => _mpv != null && HasMedia && _loadedPath != null;
+
     /// <param name="exact">true = precise (decodes to the exact frame), false = nearest keyframe (fast, for drags).</param>
     public void SeekTo(double seconds, bool exact = true)
     {
-        if (_mpv == null || !HasMedia) return;
-        if (Duration > 0) seconds = Math.Clamp(seconds, 0, Duration);
+        if (!CanSeek) return;
+        if (Duration > 0) seconds = Math.Clamp(seconds, 0, _durationGrows ? double.MaxValue : Duration);
         Position = seconds;
         Volatile.Write(ref _latestTimePos, seconds);
-        NoteSeek(seconds);
-        _mpv.CommandAsync("seek", seconds.ToString("0.###", Inv), exact ? "absolute+exact" : "absolute+keyframes");
+        Seek(seconds, seconds, exact ? "absolute+exact" : "absolute+keyframes");
     }
 
-    public void SeekRelative(double seconds, bool exact = true)
+    /// <param name="target">Where it leads, in seconds.</param>
+    /// <param name="amount">What the command says, in the unit of its <paramref name="flags"/>.</param>
+    private void Seek(double target, double amount, string flags)
     {
-        if (_mpv == null || !HasMedia) return;
-        var target = Math.Max(0, _position + seconds);
-        if (Duration > 0) target = Math.Min(target, Duration);
         NoteSeek(target);
-        _mpv.CommandAsync("seek", seconds.ToString("0.###", Inv), exact ? "relative+exact" : "relative+keyframes");
+        _mpv?.CommandAsync("seek", amount.ToString("0.###", Inv), flags);
+    }
+
+    private long _lastRelativeSeek;
+    private double _relativeTarget; // of the last step
+    private DispatcherTimer? _settleTimer;
+
+    public void SeekRelative(double seconds)
+    {
+        if (!CanSeek) return;
+        long now = Environment.TickCount64;
+        bool held = now - _lastRelativeSeek < 120;
+        bool settling = _settleTimer is { IsEnabled: true }; // mpv is not where the last step leads yet
+        _lastRelativeSeek = now;
+        var target = Math.Max(0, (held || settling ? _relativeTarget : _position) + seconds);
+        if (Duration > 0 && !_durationGrows) target = Math.Min(target, Duration);
+        _relativeTarget = target;
+        if (held && Math.Abs(seconds) >= 5)
+        {
+            // A key held down or a turning wheel: exact seeks that take longer than the next step would never get to show
+            // a picture. The keyframe before each step does, and the exact place follows when it stops.
+            SeekTo(target, exact: false);
+            if (_settleTimer == null)
+            {
+                _settleTimer = new DispatcherTimer(DispatcherPriority.Input, _ui) { Interval = TimeSpan.FromMilliseconds(150) };
+                _settleTimer.Tick += (_, _) =>
+                {
+                    _settleTimer.Stop();
+                    SeekTo(_relativeTarget);
+                };
+            }
+            _settleTimer.Start();
+        }
+        else if (settling) SeekTo(target);
+        else
+        {
+            Position = target; // the next press counts from here, not from where mpv still is
+            Volatile.Write(ref _latestTimePos, target);
+            Seek(target, seconds, "relative+exact");
+        }
         ShowOsd($"{(seconds >= 0 ? "▶▶" : "◀◀")} {Math.Abs(seconds):0.#}초   {Formatters.Time(target)} / {Formatters.Time(Duration)}", 900);
     }
 
     public void SeekPercent(double percent)
     {
-        if (_mpv == null || !HasMedia) return;
-        NoteSeek(Duration * percent / 100);
-        _mpv.CommandAsync("seek", percent.ToString("0.###", Inv), "absolute-percent+exact");
+        if (!CanSeek) return;
+        double target = Duration * percent / 100;
+        if (Duration > 0)
+        {
+            Position = target;
+            Volatile.Write(ref _latestTimePos, target);
+        }
+        Seek(target, percent, "absolute-percent+exact");
     }
 
     public void FrameStep() { if (HasMedia) _mpv?.CommandAsync("frame-step"); }
@@ -1797,8 +2040,7 @@ public sealed class PlayerEngine : ObservableObject
     public void Screenshot()
     {
         if (_mpv == null || !HasMedia) return;
-        try { Directory.CreateDirectory(_settings.ScreenshotDir); } catch { }
-        _mpv.CommandAsync((err, result) =>
+        _mpv.CommandAsync((err, result) => // mpv creates the folder
         {
             _ui.BeginInvoke(() =>
             {
@@ -1872,6 +2114,7 @@ public sealed class PlayerEngine : ObservableObject
         HistoryService.SaveNow();
         _mpv = null;
         await mpv.DisposeAsync();
+        await ReleaseDevice();
         // mpv stopped its yt-dlp runs: the cookie copies made for them can go.
         YtDlpCookies.DeleteStreamCopies();
     }

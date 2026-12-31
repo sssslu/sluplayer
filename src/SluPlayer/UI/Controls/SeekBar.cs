@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Threading;
 using SluPlayer.Core.Player;
 
 namespace SluPlayer.UI.Controls;
@@ -32,7 +33,6 @@ public sealed class SeekBar : FrameworkElement
     private double _dragValue;
     private bool _hover;
     private double _hoverProgress; // 0..1 animated track thickness
-    private long _lastDragSeekTicks;
 
     public event EventHandler<SeekRequestEventArgs>? SeekRequested;
     public event EventHandler<SeekHoverEventArgs>? HoverChanged;
@@ -49,6 +49,13 @@ public sealed class SeekBar : FrameworkElement
     {
         Height = 22;
         SnapsToDevicePixels = true;
+        _previewTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(30) };
+        _previewTimer.Tick += (_, _) =>
+        {
+            // Where the pointer came to rest counts too.
+            if (_dragging && _dragValue != _requested) RequestSeek(exact: false);
+            else _previewTimer.Stop();
+        };
     }
 
     // ---- dependency properties ------------------------------------------
@@ -200,14 +207,18 @@ public sealed class SeekBar : FrameworkElement
         double x = e.GetPosition(this).X;
         if (_dragging)
         {
-            _dragValue = XToTime(x);
-            InvalidateVisual();
-            // Live preview: keyframe seeks at most ~12 per second while dragging.
-            long now = Environment.TickCount64;
-            if (now - _lastDragSeekTicks > 80)
+            // Not for a hand that trembles during a click.
+            _moved |= Math.Abs(x - _pressX) >= 3;
+            if (_moved)
             {
-                _lastDragSeekTicks = now;
-                SeekRequested?.Invoke(this, new SeekRequestEventArgs(_dragValue, exact: false));
+                _dragValue = XToTime(x);
+                InvalidateVisual();
+                // Live preview: keyframe seeks (mpv keeps only the newest one while it works on the last).
+                if (!_previewTimer.IsEnabled)
+                {
+                    RequestSeek(exact: false);
+                    _previewTimer.Start();
+                }
             }
         }
         RaiseHover(x, true);
@@ -218,11 +229,13 @@ public sealed class SeekBar : FrameworkElement
         base.OnMouseLeftButtonDown(e);
         if (Maximum <= 0) return;
         _dragging = true;
-        _dragValue = XToTime(e.GetPosition(this).X);
+        _moved = false;
+        _pressX = e.GetPosition(this).X;
+        _dragValue = XToTime(_pressX);
         CaptureMouse();
-        _lastDragSeekTicks = Environment.TickCount64;
         DragStarted?.Invoke(this, EventArgs.Empty);
-        SeekRequested?.Invoke(this, new SeekRequestEventArgs(_dragValue, exact: false));
+        _requested = double.NaN;
+        RequestSeek(exact: false); // a picture from nearby at once; the exact one follows on release
         InvalidateVisual();
         e.Handled = true;
     }
@@ -231,7 +244,7 @@ public sealed class SeekBar : FrameworkElement
     {
         base.OnMouseLeftButtonUp(e);
         if (!_dragging) return;
-        _dragValue = XToTime(e.GetPosition(this).X);
+        if (_moved) _dragValue = XToTime(e.GetPosition(this).X);
         EndDrag(commit: true);
         e.Handled = true;
     }
@@ -251,11 +264,23 @@ public sealed class SeekBar : FrameworkElement
         {
             // Keep showing the drag target until mpv reports the new position.
             SetCurrentValue(ValueProperty, _dragValue);
-            SeekRequested?.Invoke(this, new SeekRequestEventArgs(_dragValue, exact: true));
+            RequestSeek(exact: true);
         }
         if (!_hover) AnimateHover(0);
         DragCompleted?.Invoke(this, EventArgs.Empty);
         InvalidateVisual();
+    }
+
+    private bool _moved;
+    private double _pressX;
+    private double _requested; // this drag's last request
+    private readonly DispatcherTimer _previewTimer;
+
+    private void RequestSeek(bool exact)
+    {
+        if (_dragValue == _requested && !exact) return;
+        _requested = _dragValue;
+        SeekRequested?.Invoke(this, new SeekRequestEventArgs(_dragValue, exact));
     }
 
     private void RaiseHover(double x, bool over)

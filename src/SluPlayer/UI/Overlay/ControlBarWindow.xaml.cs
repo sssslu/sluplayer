@@ -51,6 +51,7 @@ public partial class ControlBarWindow : OverlayWindow
             int steps = _shell.WheelSteps(e.Delta);
             if (steps != 0) _player.ChangeVolume(steps * 5);
         };
+        IsVisibleChanged += (_, _) => { if (IsVisible) ShowPosition(); };
         RefreshAll();
     }
 
@@ -105,12 +106,8 @@ public partial class ControlBarWindow : OverlayWindow
         switch (e.PropertyName)
         {
             case nameof(PlayerEngine.Position):
-                if (!Seek.IsDragging)
-                {
-                    Seek.Value = _player.Position;
-                    UpdateTimeText(_player.Position);
-                    if (_showRemaining) UpdateDurationText();
-                }
+                // Ten times a second, and WPF would lay out and redraw the bar for it even while the window is hidden.
+                if (IsVisible) ShowPosition();
                 break;
             case nameof(PlayerEngine.Duration):
             case nameof(PlayerEngine.IsSeekable):
@@ -152,6 +149,16 @@ public partial class ControlBarWindow : OverlayWindow
                 PreviewPopup.IsOpen = false;
                 break;
         }
+    }
+
+    private void ShowPosition()
+    {
+        if (Seek.IsDragging) return;
+        // Redrawn when it has moved by a pixel: every few seconds in a film, not ten times a second.
+        double width = Seek.ActualWidth; // 0 before the first layout
+        if (width <= 0 || Math.Abs(_player.Position - Seek.Value) * width >= Seek.Maximum) Seek.Value = _player.Position;
+        UpdateTimeText(_player.Position);
+        if (_showRemaining) UpdateDurationText();
     }
 
     private void UpdateTimeText(double pos)

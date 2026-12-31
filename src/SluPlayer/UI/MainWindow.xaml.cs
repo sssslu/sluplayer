@@ -25,6 +25,7 @@ public partial class MainWindow : Window, IShell
     private bool _engineReady;
     private bool _autoFitPending;
     private AudioView? _audioView;
+    private IdleView? _idleView;
     private PlaylistPanel? _playlistPanel;
     private PageWindow? _downloadWindow;
     private PageWindow? _settingsWindow;
@@ -36,10 +37,12 @@ public partial class MainWindow : Window, IShell
         InitializeComponent();
 
         _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); SettingsService.Save(); };
+        // On a worker: the file is flushed to disk, which can stall for a moment on a busy hard disk.
+        _saveTimer.Tick += (_, _) => { _saveTimer.Stop(); _ = Task.Run(SettingsService.Save); };
 
         _pendingOpen.AddRange(args.Where(a => !string.IsNullOrWhiteSpace(a) && !a.StartsWith("--", StringComparison.Ordinal)));
         _startupCommands.AddRange(args.Where(a => a.StartsWith("--", StringComparison.Ordinal)));
+        _opening = _pendingOpen.Count > 0;
 
         Video.HwndCreated += OnVideoHwndCreated;
         SourceInitialized += OnSourceInitialized;
@@ -55,22 +58,36 @@ public partial class MainWindow : Window, IShell
         {
             if (IsActive) Keyboard.Focus(this);
             Dispatcher.BeginInvoke(ShowControls, DispatcherPriority.Loaded);
+            Dispatcher.BeginInvoke(InitTaskbarButtons, DispatcherPriority.Background); // a few ms, visible only on hover
         };
 
         _player.PropertyChanged += OnPlayerPropertyChanged;
         _player.FileLoaded += OnFileLoaded;
-        _player.FileStarted += (_, _) => _mediaReady = false;
-        _player.MediaReady += (_, _) => { _mediaReady = true; TryAutoFit(); };
+        _player.FileStarted += (_, _) =>
+        {
+            _mediaReady = false;
+            _opening = false;
+        };
+        _player.MediaReady += (_, _) =>
+        {
+            _mediaReady = true;
+            _expectsVideo = false;
+            SyncVideoHost();
+            TryAutoFit();
+        };
         _player.EndFile += OnEndFile;
         _player.MpvShutdown += (_, _) => RequestClose();
-        _player.OpenRejected += (_, message) => ShowToast(message, ToastKind.Warning);
+        _player.OpenRejected += (_, message) =>
+        {
+            EndOpening();
+            ShowToast(message, ToastKind.Warning);
+        };
 
         RestoreWindowBounds(noActivate: args.Contains("--noactivate", StringComparer.OrdinalIgnoreCase));
         if (_settings.PlaylistPanelOpen) ShowPlaylistPanel(true);
         ApplyOnTop();
         UpdateTitle();
         UpdateSurface();
-        InitTaskbarButtons();
     }
 
     // =====================================================================
@@ -81,7 +98,9 @@ public partial class MainWindow : Window, IShell
     public PlayerEngine Player => _player;
     public AppSettings Settings => _settings;
 
-    public void Play(IReadOnlyList<string> items, bool append = false)
+    public void Play(IReadOnlyList<string> items, bool append = false) => Play(items, append, mix: false);
+
+    private void Play(IReadOnlyList<string> items, bool append, bool mix)
     {
         var list = items.Where(i => !string.IsNullOrWhiteSpace(i)).ToList();
         if (list.Count == 0) return;
@@ -97,17 +116,37 @@ public partial class MainWindow : Window, IShell
             foreach (var s in list) _player.AddSubtitle(s);
             return;
         }
-        if (append) _player.OpenMany(list, append: true);
+        if (append) _player.OpenMany(list, append: true, mix);
         else
         {
-            _autoFitPending = true;
-            _openingUrl = MediaFormats.IsUrl(list[0]);
-            _surfaceError = null;
-            if (list.Count == 1) _player.Open(list[0]);
-            else _player.OpenMany(list);
+            StartPlaying(list);
             UpdateSurface();
+            SyncVideoHost();
             ShowPlayer();
         }
+    }
+
+    private void StartPlaying(List<string> list)
+    {
+        _autoFitPending = true;
+        _opening = true;
+        _openingUrl = MediaFormats.IsUrl(list[0]);
+        _expectsVideo = !_openingUrl && MediaFormats.Classify(list[0]) == MediaKind.Video;
+        _surfaceError = null;
+        if (list.Count == 1) _player.Open(list[0]);
+        else _player.OpenMany(list);
+        // Whatever keeps mpv from even starting to load must not leave an empty window behind.
+        if (_openingTimer == null)
+        {
+            _openingTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            _openingTimer.Tick += (_, _) =>
+            {
+                _openingTimer.Stop();
+                if (_opening) EndOpening();
+            };
+        }
+        _openingTimer.Stop();
+        _openingTimer.Start();
     }
 
     public void ShowPlayer()
@@ -277,11 +316,7 @@ public partial class MainWindow : Window, IShell
         bool noActivate = commands.Contains("--noactivate", StringComparer.OrdinalIgnoreCase);
         if (_closing)
         {
-            // This instance is shutting down (mpv may already be gone): start a fresh one that waits for us.
-            // That includes the instance a restart started, when our shutdown took longer than it waits.
-            if (items.Count > 0 || commands.Count == 0
-                || commands.Any(c => c.StartsWith("--restart-wait=", StringComparison.OrdinalIgnoreCase)))
-                RelaunchAfterExit(args);
+            RelaunchAfterExit(args); // mpv may already be gone
             return;
         }
         // A plain start (Start menu, taskbar, desktop shortcut) while running brings the window back.
@@ -302,7 +337,7 @@ public partial class MainWindow : Window, IShell
                 long now = Environment.TickCount64;
                 bool burst = now - _lastExternalOpenTick < 1500;
                 _lastExternalOpenTick = now;
-                Play(items, append: burst);
+                Play(items, append: burst, mix: burst);
             }
             foreach (var c in commands) TryExecuteCommandArg(c);
         }
@@ -335,11 +370,17 @@ public partial class MainWindow : Window, IShell
         catch (Exception ex) { Log.Warn($"command '{arg}' failed: {ex.Message}"); }
     }
 
-    /// <summary>Starts a new instance that waits for this process to exit, then opens <paramref name="args"/>.</summary>
-    private static bool RelaunchAfterExit(string[] args)
+    /// <summary>
+    /// This instance is closing: starts a new one that waits for that, then opens <paramref name="args"/>. Commands
+    /// (--quit, --key=...) were meant for this one and are dropped, except those of the instance a restart started,
+    /// when this shutdown took longer than it waits.
+    /// </summary>
+    internal static void RelaunchAfterExit(string[] args)
     {
+        if (args.Length > 0 && args.All(a => a.StartsWith("--", StringComparison.Ordinal))
+            && !args.Any(a => a.StartsWith("--restart-wait=", StringComparison.OrdinalIgnoreCase))) return;
         var exe = Environment.ProcessPath;
-        if (exe == null) return false;
+        if (exe == null) return;
         try
         {
             var psi = new System.Diagnostics.ProcessStartInfo(exe) { UseShellExecute = false };
@@ -347,13 +388,8 @@ public partial class MainWindow : Window, IShell
             foreach (var a in args)
                 if (!a.StartsWith("--restart-wait=", StringComparison.OrdinalIgnoreCase)) psi.ArgumentList.Add(a);
             System.Diagnostics.Process.Start(psi);
-            return true;
         }
-        catch (Exception ex)
-        {
-            Log.Error("relaunch failed", ex);
-            return false;
-        }
+        catch (Exception ex) { Log.Error("relaunch failed", ex); }
     }
 
     // =====================================================================
@@ -367,38 +403,50 @@ public partial class MainWindow : Window, IShell
         ApplyDwmStyle();
     }
 
+    /// <summary>
+    /// The video window exists. WPF is still inside Show(): mpv starts here, and opens the file, while the rest of the
+    /// window is being set up. What needs the finished window follows in <see cref="OnEngineStarted"/>.
+    /// </summary>
     private void OnVideoHwndCreated(object? sender, EventArgs e)
     {
+        Exception? error = null;
         try
         {
             _player.Initialize(Video.VideoHwnd);
             _engineReady = true;
-            Video.EnsureChildrenDisabled();
-        }
-        catch (DllNotFoundException ex)
-        {
-            Log.Error("libmpv-2.dll missing", ex);
-            MessageBox.Show(this, "재생 엔진 없음: libmpv-2.dll", "SluPlayer", MessageBoxButton.OK, MessageBoxImage.Error);
-            return;
+            if (_pendingOpen.Count > 0)
+            {
+                _lastExternalOpenTick = Environment.TickCount64; // the rest of the selection arrives in a moment
+                StartPlaying([.. _pendingOpen]);
+            }
+            _pendingOpen.Clear();
         }
         catch (Exception ex)
         {
-            Log.Error("player init failed", ex);
-            MessageBox.Show(this, "재생 엔진 시작 실패\n\n" + ex.Message, "SluPlayer", MessageBoxButton.OK, MessageBoxImage.Error);
+            error = ex;
+        }
+        Dispatcher.BeginInvoke(() => OnEngineStarted(error));
+    }
+
+    private void OnEngineStarted(Exception? error)
+    {
+        if (error != null)
+        {
+            EndOpening();
+            bool missing = error is DllNotFoundException;
+            Log.Error(missing ? "libmpv-2.dll missing" : "player init failed", error);
+            MessageBox.Show(this, missing ? "재생 엔진 없음: libmpv-2.dll" : "재생 엔진 시작 실패\n\n" + error.Message,
+                "SluPlayer", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
         }
+        Video.CheckChildren();
+        if (_opening) ShowPlayer();
 
         // Started by a script with --noactivate: its startup commands must not take the focus either.
         var outer = _scriptNoActivate;
         _scriptNoActivate = _startupCommands.Contains("--noactivate", StringComparer.OrdinalIgnoreCase);
         try
         {
-            if (_pendingOpen.Count > 0)
-            {
-                var items = _pendingOpen.ToList();
-                _pendingOpen.Clear();
-                Play(items);
-            }
             foreach (var c in _startupCommands) TryExecuteCommandArg(c);
         }
         finally
@@ -414,7 +462,21 @@ public partial class MainWindow : Window, IShell
     }
 
     private readonly List<string> _startupCommands = new();
-    private long _lastExternalOpenTick = Environment.TickCount64;
+
+    private bool _opening;       // something was opened and mpv has not begun to load it yet: no idle panel
+    private bool _expectsVideo;  // ... or not shown yet, and it is a video file: the video window has its place already
+    private DispatcherTimer? _openingTimer;
+
+    /// <summary>The opened files came to nothing, or mpv took over.</summary>
+    private void EndOpening()
+    {
+        if (!_opening && !_expectsVideo) return;
+        _opening = _expectsVideo = false;
+        UpdateSurface();
+        SyncVideoHost();
+    }
+
+    private long _lastExternalOpenTick; // 0: nothing was opened yet
 
     // =====================================================================
     // Player area: audio view, playlist panel, idle / loading / error state
@@ -452,27 +514,49 @@ public partial class MainWindow : Window, IShell
         AudioViewHost.Visibility = audio ? Visibility.Visible : Visibility.Collapsed;
 
         bool loading = (_player.IsLoading || (_openingUrl && _player.IsIdle)) && !_player.HasVideo;
-        LoadingText.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
+        ShowLoading(loading);
 
-        bool idle = !_player.HasMedia && !loading;
-        IdlePanel.Visibility = idle ? Visibility.Visible : Visibility.Collapsed;
-        IdleText.Text = _surfaceError ?? "파일을 끌어다 놓거나 열기";
-        bool login = idle && _surfaceError != null && YtDlpErrors.NeedsLogin(_surfaceError);
-        IdleLoginButton.Visibility = login ? Visibility.Visible : Visibility.Collapsed;
-        if (login) IdleLoginButton.Content = LoginSite.For(_lastFailedUrl).Name + " 로그인";
+        bool idle = !_player.HasMedia && !loading && !_opening;
+        IdleHost.Visibility = idle ? Visibility.Visible : Visibility.Collapsed;
+        if (!idle) return;
+        if (_idleView == null) IdleHost.Content = _idleView = new IdleView(this, SignInForFailedUrl);
+        bool login = _surfaceError != null && YtDlpErrors.NeedsLogin(_surfaceError);
+        _idleView.Update(_surfaceError, login ? LoginSite.For(_lastFailedUrl).Name : null);
+    }
+
+    private DispatcherTimer? _loadingTimer;
+
+    /// <summary>Files on disk open in a blink: the loading line appears only when it takes a moment.</summary>
+    private void ShowLoading(bool loading)
+    {
+        if (!loading)
+        {
+            _loadingTimer?.Stop();
+            LoadingText.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (_loadingTimer == null)
+        {
+            _loadingTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+            _loadingTimer.Tick += (_, _) =>
+            {
+                _loadingTimer.Stop();
+                LoadingText.Visibility = Visibility.Visible;
+                SyncVideoHost();
+            };
+        }
+        if (LoadingText.Visibility != Visibility.Visible && !_loadingTimer.IsEnabled) _loadingTimer.Start();
     }
 
     /// <summary>Text the surface shows instead of video (loading or error), for --dump-state.</summary>
     private string? SurfaceMessage => LoadingText.Visibility == Visibility.Visible ? LoadingText.Text
-        : IdlePanel.Visibility == Visibility.Visible ? _surfaceError : null;
+        : IdleHost.Visibility == Visibility.Visible ? _surfaceError : null;
 
-    private void IdleOpen_Click(object sender, RoutedEventArgs e) => OpenFilesDialog();
-    private void IdleDownload_Click(object sender, RoutedEventArgs e) => ShowDownloads();
     /// <summary>
     /// Opens the in-app sign-in the failed link needs, YouTube or X (the online video is retried by OnLoginChanged).
     /// The dialog exports the cookies and refreshes mpv's yt-dlp options itself.
     /// </summary>
-    private void IdleLogin_Click(object sender, RoutedEventArgs e) => _ = Dialogs.LoginDialog.ShowAsync(this, LoginSite.For(_lastFailedUrl));
+    private void SignInForFailedUrl() => _ = Dialogs.LoginDialog.ShowAsync(this, LoginSite.For(_lastFailedUrl));
 
     /// <summary>Signed in, from any window: retry the online video that failed for lack of that sign-in.</summary>
     private void OnLoginChanged(LoginSite site, bool signedIn)
@@ -496,6 +580,8 @@ public partial class MainWindow : Window, IShell
             if (_player.HasVideo) target = VideoSurface;
             else if (_player.HasAlbumArt && _player.IsAudioOnly) target = _audioView?.CoverSlot;
         }
+        // A video file is opening: mpv makes its picture at the right size from the start (unless the loading line has to be seen).
+        if (_expectsVideo && LoadingText.Visibility != Visibility.Visible) target ??= VideoSurface;
 
         // Never hide the host window: when mpv finds its (child) window invisible on the next video reconfig it
         // calls ShowWindow(SW_SHOW), which ACTIVATES our top-level window and steals focus from other apps.
@@ -533,7 +619,7 @@ public partial class MainWindow : Window, IShell
                 UpdateTitle();
                 UpdateSurface();
                 SyncVideoHost();
-                UpdateTaskbar();
+                UpdateTaskbarSoon();
                 ApplyOnTop();
                 break;
             case nameof(PlayerEngine.HasVideo):
@@ -550,7 +636,7 @@ public partial class MainWindow : Window, IShell
                 UpdateTitle();
                 break;
             case nameof(PlayerEngine.IsPaused):
-                UpdateTaskbar();
+                UpdateTaskbarSoon();
                 if (_player.IsPaused) ShowControls();
                 else NoteActivity(showControls: false);
                 ApplyOnTop();
@@ -586,7 +672,7 @@ public partial class MainWindow : Window, IShell
         _lastEndWasError = false;
         _surfaceError = null;
         UpdateSurface();
-        Video.EnsureChildrenDisabled();
+        Video.CheckChildren();
     }
 
     private bool _lastEndWasError;
@@ -595,6 +681,7 @@ public partial class MainWindow : Window, IShell
     {
         if (e.Reason == Core.Mpv.MpvEndFileReason.Redirect) return;
         _openingUrl = false;
+        if (!_opening) _expectsVideo = false; // otherwise this is the previous file: the next one has not begun to load
         _lastEndWasError = e.Reason == Core.Mpv.MpvEndFileReason.Error;
         if (_lastEndWasError)
         {
@@ -605,6 +692,7 @@ public partial class MainWindow : Window, IShell
             _surfaceError = (reason.Length > 0 ? "재생 실패: " + reason : "재생 실패") + (name.Length > 0 ? "\n" + name : "");
         }
         UpdateSurface();
+        SyncVideoHost();
     }
 
     /// <summary>mpv's end-file error in Korean. Failed yt-dlp lookups already arrive translated (PlayerEngine).</summary>
@@ -684,8 +772,15 @@ public partial class MainWindow : Window, IShell
         }
 
         _closing = true;
+        _saveTimer.Stop();
         SaveWindowBounds();
         HideOverlays();
+        // Gone at once for the user, with the sound; saving and shutting mpv down take another moment. (Not WPF's Hide():
+        // it would hide mpv's window too, see SyncVideoHost.)
+        _player.Pause();
+        Win32.ShowWindow(_hwnd, Win32.SW_HIDE);
+        _downloadWindow?.Hide();
+        _settingsWindow?.Hide();
         try
         {
             AppLifetime.RunShutdownHandlers();
@@ -695,7 +790,7 @@ public partial class MainWindow : Window, IShell
                 w.CloseForExit();
                 (w.Page as IDisposable)?.Dispose();
             }
-            await _player.ShutdownAsync();
+            await Task.WhenAny(_player.ShutdownAsync(), Task.Delay(5000)); // nobody sees a window that waits for mpv
         }
         catch (Exception ex)
         {

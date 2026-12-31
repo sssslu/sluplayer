@@ -44,21 +44,7 @@
               MouseLeave="VideoSurface_MouseLeave">
             <ContentControl x:Name="AudioViewHost" Focusable="False" IsTabStop="False" Visibility="Collapsed" />
 
-            <!-- Nothing loaded: icon, one line (or the last error), open / download. Centred between the overlay bars
-                 (the bottom bar takes clicks over its whole height), so the buttons stay clickable in small windows. -->
-            <StackPanel x:Name="IdlePanel" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24,64,24,112">
-                <Image Source="/Assets/logo-64.png" Width="56" Height="56" RenderOptions.BitmapScalingMode="HighQuality" />
-                <TextBlock x:Name="IdleText" Margin="0,16,0,0" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="560"
-                           Foreground="{StaticResource Brush.TextSecondary}" FontSize="{StaticResource FontSize.BodyLarge}" />
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,18,0,0">
-                    <Button x:Name="IdleLoginButton" Style="{StaticResource Btn.Primary}" Content="YouTube 로그인" MinWidth="96" Margin="0,0,8,0"
-                            Focusable="False" Visibility="Collapsed" Click="IdleLogin_Click" />
-                    <Button Style="{StaticResource Btn.Primary}" Content="열기" MinWidth="96" Focusable="False"
-                            ToolTip="파일 열기 (Ctrl+O)" Click="IdleOpen_Click" />
-                    <Button Style="{StaticResource Btn.Secondary}" Content="다운로드" MinWidth="96" Margin="8,0,0,0" Focusable="False"
-                            ToolTip="다운로드 (Ctrl+D)" Click="IdleDownload_Click" />
-                </StackPanel>
-            </StackPanel>
+            <ContentControl x:Name="IdleHost" Focusable="False" IsTabStop="False" Visibility="Collapsed" />
 
             <TextBlock x:Name="LoadingText" Text="불러오는 중…" HorizontalAlignment="Center" VerticalAlignment="Center"
                        Foreground="{StaticResource Brush.TextSecondary}" FontSize="{StaticResource FontSize.Subtitle}" Visibility="Collapsed" />

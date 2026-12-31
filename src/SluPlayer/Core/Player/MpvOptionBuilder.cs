@@ -45,7 +45,7 @@ public static class MpvOptionBuilder
         yield return ("load-positioning", "no");
         yield return ("load-auto-profiles", "no");
         yield return ("load-stats-overlay", "no");
-        yield return ("media-controls", "yes");            // Windows SMTC (media keys, volume flyout)
+        yield return ("media-controls", "no");             // switched on with the first file (PlayerEngine)
 
         // ---- GPU decode + render --------------------------------------------
         yield return ("vo", "gpu-next");
@@ -55,6 +55,10 @@ public static class MpvOptionBuilder
         var adapter = GpuInfo.PreferredAdapterName; // hybrid GPUs: the high-performance one
         if (!string.IsNullOrWhiteSpace(adapter))
             yield return ("d3d11-adapter", adapter!);
+        // Integrated graphics: mpv's default chroma scaler alone would take most of the time there is for a 4K frame
+        // (4K60 in a 720p window on a two-core Radeon: 14.8 ms per frame, 6.2 ms with this one).
+        if (GpuInfo.RenderAdapter is not { DedicatedVideoMemory: >= 1UL << 30 })
+            yield return ("cscale", "bilinear");
         // config=no makes ~~cache paths resolve to nothing, so these must be explicit.
         yield return ("gpu-shader-cache-dir", AppPaths.ShaderCacheDir);
         yield return ("icc-cache-dir", Path.Combine(AppPaths.LocalDir, "icc-cache"));
@@ -68,8 +72,9 @@ public static class MpvOptionBuilder
         yield return ("resume-playback", "no"); // SluPlayer keeps its own resume positions (history.json)
         yield return ("hr-seek", "default");
         yield return ("hr-seek-framedrop", "yes");
-        yield return ("demuxer-max-bytes", "512MiB");
-        yield return ("demuxer-max-back-bytes", "256MiB");
+        // Online streams and files on network drives (files on this PC are not cached): several minutes both ways.
+        yield return ("demuxer-max-bytes", "150MiB");
+        yield return ("demuxer-max-back-bytes", "100MiB");
         yield return ("cache-pause-wait", "2");
         yield return ("network-timeout", "20");
         yield return ("reset-on-next-file", "video-rotate,video-aspect-override,sub-delay,audio-delay");
@@ -94,7 +99,7 @@ public static class MpvOptionBuilder
 
         // ---- subtitles -------------------------------------------------------
         yield return ("sub-auto", "fuzzy");
-        yield return ("sub-file-paths", "sub;subs;subtitle;subtitles;Sub;Subs;Subtitles");
+        yield return ("sub-file-paths", "sub;subs;subtitle;subtitles"); // Windows ignores case: "Sub" too would load everything twice
         yield return ("slang", "ko,kor,en,eng");
         // mpv tries UTF-8 first, then this codepage: cp949 covers Korean SMI/SRT (incl. EUC-KR).
         yield return ("sub-codepage", "cp949");
@@ -135,13 +140,23 @@ public static class MpvOptionBuilder
     public static IEnumerable<(string Name, Dictionary<string, string> Map)> BuildMaps()
     {
         var ytdlp = ToolLocator.YtDlp;
-        if (ytdlp != null) yield return ("script-opts", new Dictionary<string, string> { ["ytdl_hook-ytdl_path"] = ytdlp });
+        if (ytdlp != null)
+            yield return ("script-opts", new Dictionary<string, string>
+            {
+                ["ytdl_hook-ytdl_path"] = ytdlp,
+                // Pages that go to yt-dlp right away (mpv first tries to play other links itself): mpv's list and more.
+                ["ytdl_hook-include"] = @"^%w+%.youtube%.com/|^youtube%.com/|^youtu%.be/|^%w+%.twitch%.tv/|^twitch%.tv/"
+                    + @"|^x%.com/|^twitter%.com/|^%w+%.twitter%.com/|^%w+%.instagram%.com/|^vimeo%.com/|^%w+%.tiktok%.com/",
+            });
 
         // Each pair becomes "--key value" on yt-dlp's command line ("" = bare flag).
         var raw = new Dictionary<string, string>
         {
             ["ignore-config"] = "",
             ["cache-dir"] = AppPaths.YtDlpCacheDir,
+            // yt-dlp's own order for YouTube with AV1 behind VP9: graphics cards from before about 2021 have no AV1
+            // decoder, and the CPU would have to do it.
+            ["format-sort"] = "quality,res,fps,hdr:12,source,vcodec:vp9.2",
         };
         var deno = ToolLocator.Deno;
         if (deno != null) raw["js-runtimes"] = "deno:" + deno;

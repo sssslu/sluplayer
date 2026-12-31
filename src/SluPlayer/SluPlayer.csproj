@@ -16,16 +16,23 @@
     <ApplicationIcon>Assets\SluPlayer.ico</ApplicationIcon>
     <AssemblyName>SluPlayer</AssemblyName>
     <RootNamespace>SluPlayer</RootNamespace>
+    <StartupObject>SluPlayer.Program</StartupObject>
     <Product>SluPlayer</Product>
     <Company>slu</Company>
     <Description>SluPlayer - GPU accelerated media player and online video downloader</Description>
     <Copyright>Copyright (c) 2026 slu</Copyright>
     <Version>1.5.0</Version>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <TieredPGO>true</TieredPGO>
+    <!-- The code is precompiled. By default .NET recompiles whatever ran 30 times, about 2,500 methods of WPF and the
+         runtime in the first seconds after a start: several seconds of CPU on a slow PC, for no measurable gain. -->
+    <TieredPGO>false</TieredPGO>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
+
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.CallCountThreshold" Value="3000" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
@@ -58,6 +65,7 @@
   <ItemGroup>
     <None Update="Assets\FrameGen\framegen.vpy" Link="framegen\framegen.vpy" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Assets\FrameGen\python314._pth" Link="framegen\python314._pth" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\FrameGen\rife-v4-empty\*" Link="framegen\rife\rife-v4-empty\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

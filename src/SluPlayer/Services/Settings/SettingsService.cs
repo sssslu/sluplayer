@@ -17,6 +17,7 @@ public static class SettingsService
     };
 
     private static readonly object SaveLock = new();
+    private static string? _saved; // what the file holds (SaveLock)
 
     public static AppSettings Current { get; private set; } = new();
 
@@ -40,13 +41,17 @@ public static class SettingsService
         return Current;
     }
 
+    /// <summary>Any thread. Flushes to disk, which can take a moment.</summary>
     public static void Save()
     {
         lock (SaveLock)
         {
             try
             {
-                WriteAtomic(AppPaths.SettingsFile, JsonSerializer.Serialize(Current, JsonOptions));
+                var json = JsonSerializer.Serialize(Current, JsonOptions);
+                if (json == _saved) return;
+                WriteAtomic(AppPaths.SettingsFile, json);
+                _saved = json;
             }
             catch (Exception ex)
             {

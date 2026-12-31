@@ -13,6 +13,7 @@ public partial class MainWindow
     private bool _isFullscreen;
     private WindowState _preFullscreenState;
     private Rect _preFullscreenBounds;
+    private Win32.RECT _preFullscreenNormal; // the same as Windows stores it for a maximized window
     private bool _inSizeMove;
     private bool _wasMaximizedBeforeMinimize;
 
@@ -73,6 +74,7 @@ public partial class MainWindow
 
     private void OnWindowStateChanged()
     {
+        _player.OnWindowMinimized(WindowState == WindowState.Minimized);
         if (WindowState == WindowState.Minimized)
         {
             HideOverlays();
@@ -131,6 +133,18 @@ public partial class MainWindow
 
         Chrome.ResizeBorderThickness = new Thickness(0);
         Chrome.GlassFrameThickness = new Thickness(0);
+        if (_preFullscreenState == WindowState.Maximized)
+        {
+            // Straight to the screen's size: restoring first would show the small window for a moment.
+            var place = new Win32.WINDOWPLACEMENT { length = Marshal.SizeOf<Win32.WINDOWPLACEMENT>() };
+            Win32.GetWindowPlacement(_hwnd, ref place);
+            _preFullscreenNormal = place.rcNormalPosition;
+            // Placements count from the work area's corner (a taskbar on the left or at the top moves it).
+            int dx = info.rcWork.Left - r.Left, dy = info.rcWork.Top - r.Top;
+            place.rcNormalPosition = new Win32.RECT { Left = r.Left - dx, Top = r.Top - dy, Right = r.Right - dx, Bottom = r.Bottom - dy };
+            place.showCmd = QuietCommand ? Win32.SW_SHOWNOACTIVATE : Win32.SW_SHOWNORMAL;
+            Win32.SetWindowPlacement(_hwnd, ref place);
+        }
         RestoreNormalState();
         ResizeMode = ResizeMode.NoResize;
         Win32.SetDwmInt(_hwnd, Win32.DWMWA_WINDOW_CORNER_PREFERENCE, Win32.DWMWCP_DONOTROUND);
@@ -152,18 +166,21 @@ public partial class MainWindow
         Chrome.ResizeBorderThickness = new Thickness(6);
         Chrome.GlassFrameThickness = new Thickness(0, 0, 0, 1);
         Win32.SetDwmInt(_hwnd, Win32.DWMWA_WINDOW_CORNER_PREFERENCE, Win32.DWMWCP_ROUND);
-        if (_preFullscreenState == WindowState.Maximized)
+        // SW_MAXIMIZE always activates: a --noactivate command leaves the window at its normal bounds.
+        if (_preFullscreenState == WindowState.Maximized && !QuietCommand)
         {
-            Left = _preFullscreenBounds.Left; Top = _preFullscreenBounds.Top;
-            Width = _preFullscreenBounds.Width; Height = _preFullscreenBounds.Height;
-            // SW_MAXIMIZE always activates: a --noactivate command leaves the window at its normal bounds.
-            if (QuietCommand) _keepMaximized = true;
-            else WindowState = WindowState.Maximized;
+            WindowState = WindowState.Maximized;
+            // And the bounds to restore to. (Not through WPF: a taskbar at the top would move them with every round.)
+            var place = new Win32.WINDOWPLACEMENT { length = Marshal.SizeOf<Win32.WINDOWPLACEMENT>() };
+            Win32.GetWindowPlacement(_hwnd, ref place);
+            place.rcNormalPosition = _preFullscreenNormal;
+            place.showCmd = Win32.SW_SHOWMAXIMIZED;
+            Win32.SetWindowPlacement(_hwnd, ref place);
         }
         else
         {
-            Left = _preFullscreenBounds.Left; Top = _preFullscreenBounds.Top;
-            Width = _preFullscreenBounds.Width; Height = _preFullscreenBounds.Height;
+            if (_preFullscreenState == WindowState.Maximized) _keepMaximized = true;
+            SetBounds(_preFullscreenBounds);
         }
         Win32.SetWindowPos(_hwnd, 0, 0, 0, 0, 0,
             Win32.SWP_FRAMECHANGED | Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
@@ -228,7 +245,20 @@ public partial class MainWindow
         double cx = Left + Width / 2, cy = Top + Height / 2;
         double left = Math.Clamp(cx - newW / 2, workL, Math.Max(workL, workL + workW - newW));
         double top = Math.Clamp(cy - newH / 2, workT, Math.Max(workT, workT + workH - newH));
-        Left = left; Top = top; Width = newW; Height = newH;
+        SetBounds(new Rect(left, top, newW, newH));
+    }
+
+    /// <summary>
+    /// Moves and sizes the window at once. WPF applies Left, Top, Width and Height one after the other, each with a
+    /// layout and a new size for mpv's picture in between; it takes the values over from the window by itself.
+    /// </summary>
+    private void SetBounds(Rect r)
+    {
+        var dpi = VisualTreeHelper.GetDpi(this);
+        int Px(double dip, double scale) => (int)Math.Round(dip * scale);
+        int x = Px(r.Left, dpi.DpiScaleX), y = Px(r.Top, dpi.DpiScaleY);
+        Win32.SetWindowPos(_hwnd, 0, x, y, Px(r.Width, dpi.DpiScaleX), Px(r.Height, dpi.DpiScaleY),
+            Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE);
     }
 
     // ---- always on top ----------------------------------------------------------
@@ -335,8 +365,19 @@ public partial class MainWindow
         UpdateTaskbar();
     }
 
+    private bool _taskbarPending;
+
+    /// <summary>After the reaction the user waits for: WPF redraws all thumbnail buttons and calls Explorer for every change.</summary>
+    private void UpdateTaskbarSoon()
+    {
+        if (_taskbarPending) return;
+        _taskbarPending = true;
+        Dispatcher.BeginInvoke(UpdateTaskbar, System.Windows.Threading.DispatcherPriority.Background);
+    }
+
     private void UpdateTaskbar()
     {
+        _taskbarPending = false;
         if (_thumbPlay == null) return;
         bool playing = _player.IsPlaying;
         _thumbPlay.ImageSource = GlyphImage.Render((string)FindResource(playing ? "Icon.Pause" : "Icon.Play"));
@@ -354,7 +395,8 @@ public partial class MainWindow
         }
         var state = _player.IsPaused ? TaskbarItemProgressState.Paused : TaskbarItemProgressState.Normal;
         if (Taskbar.ProgressState != state) Taskbar.ProgressState = state;
-        Taskbar.ProgressValue = Math.Clamp(_player.Position / _player.Duration, 0, 1);
+        // Whole percents: every new value is a call to Explorer, and the position changes ten times a second.
+        Taskbar.ProgressValue = Math.Round(Math.Clamp(_player.Position / _player.Duration, 0, 1), 2);
     }
 
     private bool HandleAppCommand(int cmd)
