@@ -83,9 +83,12 @@ public sealed class PlaylistAnalysisViewModel : DownloadOptionsViewModel
     private List<DownloadRequest> CreateRequests(IEnumerable<PlaylistEntryViewModel> entries)
     {
         var options = BuildOptions();
-        return entries.Where(e => !e.IsPlaylist)
+        var chosen = entries.Where(e => !e.IsPlaylist).ToList();
+        // YouTube slows down or blocks visitors after some hundred videos an hour; a handful needs no pauses.
+        bool batch = chosen.Count > 10;
+        return chosen
             .Select(e => new DownloadRequest(e.Url, options, e.Title, e.Entry.Channel ?? Info.Uploader, e.Entry.Thumbnail,
-                e.Entry.Duration, Key: UrlTools.Key(e.Url, e.Entry.IeKey, e.Entry.Id), FromPlaylist: e.Entry.Source == null,
+                e.Entry.Duration, Key: UrlTools.Key(e.Url, e.Entry.IeKey, e.Entry.Id), FromPlaylist: batch && e.Entry.Source == null && e.Entry.Item == null,
                 PlaylistItem: e.Entry.Item, Source: e.Entry.Source))
             .ToList();
     }

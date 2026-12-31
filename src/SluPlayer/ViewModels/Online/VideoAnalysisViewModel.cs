@@ -33,5 +33,5 @@ public sealed class VideoAnalysisViewModel : DownloadOptionsViewModel
     /// <summary>The list request for the current choice.</summary>
     public DownloadRequest CreateRequest() => new(
         Info.WebpageUrl, BuildOptions(), Info.Title, Info.Uploader, Info.Thumbnail, Info.Duration,
-        Key: UrlTools.Key(Info.WebpageUrl, Info.ExtractorKey, Info.Id), Source: Info.Source);
+        Key: UrlTools.Key(Info.WebpageUrl, Info.ExtractorKey, Info.Id), Source: Info.Source, Answer: Info.Answer);
 }

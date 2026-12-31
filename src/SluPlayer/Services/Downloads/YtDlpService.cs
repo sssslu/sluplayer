@@ -124,6 +124,8 @@ public static class YtDlpService
     /// <param name="source">The page the link was found in (its headers and cookies go along).</param>
     public static async Task<AnalysisResult> AnalyzeAsync(string url, bool wholePlaylist, CancellationToken ct, PageSource? source = null)
     {
+        // Finding the tools, copying the cookies and starting the process: not on the caller's (UI) thread.
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         var t = Tools ?? throw new YtDlpException(YtDlpError.EngineMissing());
         using var cookies = CookieLease.Acquire(source?.Cookies);
         var args = CommonArgs(t, cookies);
@@ -296,12 +298,23 @@ public sealed class YtDlpProcess : IDisposable
         Completion = WaitAsync(outPump, errPump);
     }
 
-    public static YtDlpProcess Start(ToolPaths t, IReadOnlyList<string> args, Action<string, bool> onLine)
+    /// <param name="input">Written to standard input.</param>
+    public static YtDlpProcess Start(ToolPaths t, IReadOnlyList<string> args, Action<string, bool> onLine, byte[]? input = null)
     {
         var p = new Process { StartInfo = YtDlpService.CreateStartInfo(t, args) };
         p.Start();
         ChildProcessJob.Add(p);
-        try { p.StandardInput.Close(); } catch { }
+        // A video that plays meanwhile comes first (ffmpeg and deno inherit this).
+        try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (input != null) await p.StandardInput.BaseStream.WriteAsync(input).ConfigureAwait(false);
+                p.StandardInput.Close();
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException) { } // stopped before it read everything
+        });
         Log.Info($"yt-dlp download started (pid {p.Id}): {YtDlpService.Describe(args)}");
         return new YtDlpProcess(p, onLine);
     }

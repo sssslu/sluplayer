@@ -102,6 +102,7 @@ public sealed class DownloadManager
                 FromPlaylist = r.FromPlaylist,
                 PlaylistItem = r.PlaylistItem,
                 Source = r.Source,
+                Answer = r.Answer,
                 Title = string.IsNullOrWhiteSpace(r.Title) ? r.Url : r.Title!,
                 Uploader = r.Uploader,
                 ThumbnailUrl = r.ThumbnailUrl,
@@ -259,6 +260,7 @@ public sealed class DownloadManager
         public DownloadItem Item { get; } = item;
         public YtDlpProcess? Process;
         public StopReason Stop;
+        public VideoAnswer? Answer;
         public string[] SelParts = [];
         public long? SelSize;
         public readonly Dictionary<string, PartProgress> Parts = new();
@@ -310,9 +312,14 @@ public sealed class DownloadManager
                 return;
             }
 
-            var args = DownloadArgs.Build(item.Options, dir, item.Url, item.FromPlaylist, tools, lease, item.NameSuffix, item.PlaylistItem, item.Source);
+            // Good for one run: a resume or a retry asks the site again.
+            job.Answer = item.Answer is { IsFresh: true } answer ? answer : null;
+            item.Answer = null;
+            var args = DownloadArgs.Build(item.Options, dir, item.Url, item.FromPlaylist, tools, lease, item.NameSuffix, item.PlaylistItem,
+                item.Source, fromAnswer: job.Answer != null);
             item.FirstStartedUtc ??= DateTime.UtcNow;
-            job.Process = YtDlpProcess.Start(tools, args, (line, isErr) => _ui.BeginInvoke(() => OnLine(job, line, isErr)));
+            job.Process = await Task.Run(() => YtDlpProcess.Start(tools, args,
+                (line, isErr) => _ui.BeginInvoke(() => OnLine(job, line, isErr)), job.Answer?.Json));
             if (job.Stop != StopReason.None) job.Process.Kill(); // paused/cancelled while starting
 
             int code = await job.Process.Completion;
@@ -401,6 +408,7 @@ public sealed class DownloadManager
                 item.PartialName = null;
                 item.FilePath = null;
                 item.StageText = null;
+                item.Answer = job.Answer;
                 item.State = DownloadState.Queued;
                 return;
         }
@@ -568,7 +576,7 @@ public sealed class DownloadManager
         // yt-dlp's first samples of a (re)started download report tiny speeds → absurd ETAs; skip them.
         bool warm = ++job.ProgressLines > 2;
         // Persist progress now and then so a crash/kill restores a meaningful "일시정지 · 45%".
-        if (DateTime.UtcNow - _lastProgressSaveUtc > TimeSpan.FromSeconds(5))
+        if (DateTime.UtcNow - _lastProgressSaveUtc > TimeSpan.FromSeconds(30))
         {
             _lastProgressSaveUtc = DateTime.UtcNow;
             SaveSoon();
@@ -865,23 +873,20 @@ public sealed class DownloadManager
     public void SaveNow()
     {
         var model = new DownloadsFileModel { NextSeq = _seq, Items = Items.Select(i => i.ToRecord()).ToList() };
-        string json;
-        try { json = JsonSerializer.Serialize(model, SettingsService.JsonOptions); }
-        catch (Exception ex) { Log.Error("failed to serialize downloads", ex); return; }
-        // WriteAtomic flushes to disk, which can stall for a moment on a busy hard disk (progress saves come every 5 s
-        // during downloads): write on a worker, except at exit, where the save must finish before the process ends.
+        // WriteAtomic flushes to disk, which can stall for a moment on a busy hard disk (progress saves come during
+        // downloads): on a worker, except at exit, where the save must finish before the process ends.
         long version = ++_saveVersion;
-        if (_shuttingDown) WriteSnapshot(json, version);
-        else _ = Task.Run(() => WriteSnapshot(json, version));
+        if (_shuttingDown) WriteSnapshot(model, version);
+        else _ = Task.Run(() => WriteSnapshot(model, version));
     }
 
-    private void WriteSnapshot(string json, long version)
+    private void WriteSnapshot(DownloadsFileModel model, long version)
     {
         lock (_saveLock)
         {
             if (version < _savedVersion) return; // a newer snapshot is already on disk
             _savedVersion = version;
-            try { SettingsService.WriteAtomic(AppPaths.DownloadsFile, json); }
+            try { SettingsService.WriteAtomic(AppPaths.DownloadsFile, JsonSerializer.Serialize(model, SettingsService.JsonOptions)); }
             catch (Exception ex) { Log.Error("failed to save downloads.json", ex); }
         }
     }

@@ -428,7 +428,7 @@ public sealed partial class SettingsViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>Directory.Exists on a worker thread; false when it takes longer than 1.5 s.</summary>
-    private static async Task<bool> DirectoryExistsAsync(string? path)
+    internal static async Task<bool> DirectoryExistsAsync(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
         var probe = Task.Run(() => Directory.Exists(path));

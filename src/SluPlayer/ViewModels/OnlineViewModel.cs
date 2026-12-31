@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Collections.Specialized;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
@@ -25,13 +24,13 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
         _shell = shell;
         // First use restores downloads.json (unfinished items come back paused).
         Manager = DownloadManager.Instance;
-        Manager.Changed += RefreshListState;
-        Manager.Items.CollectionChanged += OnItemsChanged;
+        Manager.Changed += RefreshListState; // also follows every change of the list itself
         YtDlpUpdater.EngineUpdated += OnEngineUpdated;
         LoginDialog.LoginChanged += OnLoginChanged;
 
-        AnalyzeCommand = new AsyncRelayCommand(() => AnalyzeAsync(UrlText, null));
-        PasteCommand = new AsyncRelayCommand(PasteAsync);
+        // Usable while they run: another link replaces the analysis under way.
+        AnalyzeCommand = new AsyncRelayCommand(() => AnalyzeAsync(UrlText, null), Concurrent);
+        PasteCommand = new AsyncRelayCommand(PasteAsync, Concurrent);
         CancelAnalysisCommand = new RelayCommand(() => _analysisCts?.Cancel());
         VideoOnlyCommand = new AsyncRelayCommand(() => ResolvePlaylistChoiceAsync(false));
         WholePlaylistCommand = new AsyncRelayCommand(() => ResolvePlaylistChoiceAsync(true));
@@ -173,6 +172,7 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
             return;
         }
         if (url != _urlText.Trim()) UrlText = url;
+        if (_analysisCts is { IsCancellationRequested: false } && _analyzing == (url, wholePlaylist)) return; // Enter held down, a double click
 
         _analysisCts?.Cancel();
         Video = null;
@@ -191,6 +191,7 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
         }
 
         _lastWholePlaylist = wholePlaylist;
+        _analyzing = (url, wholePlaylist);
         await RunAnalysisAsync(url, async ct =>
         {
             var analyzeUrl = url;
@@ -216,6 +217,8 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
             }
         });
     }
+
+    private (string Url, bool? WholePlaylist) _analyzing;
 
     /// <summary>Sites with an extractor that works get their own message; a page's player can help with the rest.</summary>
     private static bool CanSearchPage(string url, YtErrorKind kind)
@@ -330,8 +333,6 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
     private bool _canClearFinished;
     public bool CanClearFinished { get => _canClearFinished; private set => SetProperty(ref _canClearFinished, value); }
 
-    private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e) => RefreshListState();
-
     private void RefreshListState()
     {
         var items = Manager.Items;
@@ -348,28 +349,34 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
             failed > 0 ? $"실패 {failed}" : null);
     }
 
-    private void PlayItem(DownloadItem? item)
+    // The folders can be on a disk that sleeps or a share that is offline, which answers after seconds: disk work runs
+    // on the thread pool.
+
+    private async void PlayItem(DownloadItem? item)
     {
-        if (item?.FilePath == null) return;
-        if (!File.Exists(item.FilePath))
+        if (item?.FilePath is not { } file) return;
+        if (!await Task.Run(() => File.Exists(file)))
         {
-            ShowMessage("파일 없음: " + Path.GetFileName(item.FilePath), error: true);
+            ShowMessage("파일 없음: " + Path.GetFileName(file), error: true);
             return;
         }
-        _shell.Play(item.FilePath);
+        _shell.Play(file);
     }
 
-    private void OpenFolder(string dir, string? file)
+    private async void OpenFolder(string dir, string? file)
     {
         try
         {
-            if (file != null && File.Exists(file))
+            await Task.Run(() =>
             {
-                Process.Start(new ProcessStartInfo("explorer.exe") { Arguments = $"/select,\"{file}\"", UseShellExecute = false });
-                return;
-            }
-            Directory.CreateDirectory(dir);
-            Process.Start(new ProcessStartInfo("explorer.exe") { Arguments = $"\"{dir}\"", UseShellExecute = false });
+                if (file != null && File.Exists(file))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe") { Arguments = $"/select,\"{file}\"", UseShellExecute = false });
+                    return;
+                }
+                Directory.CreateDirectory(dir);
+                Process.Start(new ProcessStartInfo("explorer.exe") { Arguments = $"\"{dir}\"", UseShellExecute = false });
+            });
         }
         catch (Exception ex)
         {
@@ -471,7 +478,6 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
     {
         _analysisCts?.Cancel();
         Manager.Changed -= RefreshListState;
-        Manager.Items.CollectionChanged -= OnItemsChanged;
         YtDlpUpdater.EngineUpdated -= OnEngineUpdated;
         LoginDialog.LoginChanged -= OnLoginChanged;
     }

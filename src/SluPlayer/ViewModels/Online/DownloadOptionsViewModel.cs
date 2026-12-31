@@ -57,7 +57,7 @@ public abstract class DownloadOptionsViewModel : ObservableObject
         _kind = o.Kind;
         _container = o.Container;
         _audioFormat = o.AudioFormat;
-        ChangeFolderCommand = new RelayCommand(ChangeFolder);
+        ChangeFolderCommand = new AsyncRelayCommand(ChangeFolderAsync);
     }
 
     protected AppSettings S => Shell.Settings;
@@ -147,16 +147,14 @@ public abstract class DownloadOptionsViewModel : ObservableObject
     public string OutputDirText => OnlineFormat.ShortPath(OutputDir);
     public IRelayCommand ChangeFolderCommand { get; }
 
-    private void ChangeFolder()
+    private async Task ChangeFolderAsync()
     {
-        var dlg = new Microsoft.Win32.OpenFolderDialog { Title = IsAudio ? "음악 저장 폴더" : "영상 저장 폴더" };
-        try
-        {
-            if (Directory.Exists(OutputDir)) dlg.InitialDirectory = OutputDir;
-        }
-        catch { }
+        bool audio = IsAudio;
+        var current = OutputDir;
+        var dlg = new Microsoft.Win32.OpenFolderDialog { Title = audio ? "음악 저장 폴더" : "영상 저장 폴더" };
+        if (await SettingsViewModel.DirectoryExistsAsync(current)) dlg.InitialDirectory = current;
         if (dlg.ShowDialog(OnlineFormat.ActiveWindow(Shell)) != true) return;
-        if (IsAudio) S.AudioDownloadDir = dlg.FolderName;
+        if (audio) S.AudioDownloadDir = dlg.FolderName;
         else S.DownloadDir = dlg.FolderName;
         Shell.SaveSettings();
         OnPropertyChanged(nameof(OutputDirText));

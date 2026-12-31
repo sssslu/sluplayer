@@ -17,7 +17,8 @@ public sealed record DownloadRequest(
     string? Key = null,
     bool FromPlaylist = false,
     int? PlaylistItem = null,
-    PageSource? Source = null);
+    PageSource? Source = null,
+    VideoAnswer? Answer = null);
 
 /// <summary>One list/history entry. Observable; only touched on the UI thread.</summary>
 public sealed class DownloadItem : ObservableObject
@@ -33,6 +34,8 @@ public sealed class DownloadItem : ObservableObject
     public int? PlaylistItem { get; init; }
     /// <summary>The web page the video was found in, or null (its cookies are gone after a restart).</summary>
     public PageSource? Source { get; init; }
+    /// <summary>The analysis this item came from, for its first run (not saved).</summary>
+    public VideoAnswer? Answer { get; set; }
     public DateTime CreatedAt { get; init; } = DateTime.Now;
 
     /// <summary>UTC time the item was first started (partial-file cleanup only deletes side files newer than this).</summary>

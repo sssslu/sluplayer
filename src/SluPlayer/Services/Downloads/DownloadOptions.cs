@@ -64,12 +64,14 @@ public static class DownloadArgs
         => string.IsNullOrEmpty(suffix) && withId ? OutputTemplate
             : "%(title).150B" + (withId ? " [%(id)s]" : "") + (suffix ?? "").Replace("%", "%%") + ".%(ext)s";
 
-    /// <param name="batch">Playlist/batch items: polite pauses between requests (YouTube may block fast batches).</param>
+    /// <param name="batch">Items of a long playlist: polite pauses between requests (YouTube may block fast batches).</param>
     /// <param name="nameSuffix">Appended to the file name when a different download already uses the plain name.</param>
     /// <param name="playlistItem">One video of a multi-video post (Instagram, X): the post URL alone gets all of them.</param>
     /// <param name="source">The page the video was found in.</param>
+    /// <param name="fromAnswer">The analysis (<see cref="VideoAnswer"/>) comes on standard input.</param>
     public static List<string> Build(DownloadOptions o, string outputDir, string url, bool batch,
-        ToolPaths t, CookieLease cookies, string? nameSuffix = null, int? playlistItem = null, PageSource? source = null)
+        ToolPaths t, CookieLease cookies, string? nameSuffix = null, int? playlistItem = null, PageSource? source = null,
+        bool fromAnswer = false)
     {
         var a = YtDlpService.CommonArgs(t, cookies);
         a.AddRange(YtDlpService.SourceArgs(source));
@@ -94,9 +96,12 @@ public static class DownloadArgs
         // extra re-mux of large video files for a cover).
         a.Add("--embed-metadata");
         a.Add(o.IsAudio ? "--embed-thumbnail" : "--embed-chapters");
+        // yt-dlp moves the index of every MP4 it writes to the front (the whole file is written again). The metadata
+        // pass right after the merge does that for the finished file.
+        if (!o.IsAudio) a.AddRange(["--ppa", "Merger+ffmpeg_o:-movflags -faststart"]);
         if (batch) a.AddRange(["--sleep-requests", "0.75", "--sleep-interval", "5"]);
-        a.Add("--");
-        a.Add(url);
+        // Without --abort-on-error yt-dlp would not ask the site again when an address in the answer has expired.
+        a.AddRange(fromAnswer ? ["--abort-on-error", "--load-info-json", "-"] : ["--", url]);
         return a;
     }
 

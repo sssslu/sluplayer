@@ -34,6 +34,20 @@ public sealed class MediaFormat
     public bool IsHdr => DynamicRange is { Length: > 0 } d && !d.Equals("SDR", StringComparison.OrdinalIgnoreCase);
 }
 
+/// <summary>
+/// yt-dlp's whole answer about one video. A download that follows soon starts from it instead of asking the site a
+/// second time (seconds, on YouTube).
+/// </summary>
+public sealed class VideoAnswer(string json)
+{
+    private readonly long _at = Environment.TickCount64;
+
+    public byte[] Json { get; } = System.Text.Encoding.UTF8.GetBytes(json);
+
+    /// <summary>Sites sign their file addresses for hours at least; yt-dlp asks again by itself when one has expired.</summary>
+    public bool IsFresh => Environment.TickCount64 - _at < 30 * 60 * 1000;
+}
+
 public sealed class MediaInfo
 {
     public string Id { get; init; } = "";
@@ -46,6 +60,9 @@ public sealed class MediaInfo
     public IReadOnlyList<MediaFormat> Formats { get; init; } = [];
     /// <summary>Set for a video found in a web page (<see cref="PageVideoFinder"/>).</summary>
     public PageSource? Source { get; init; }
+
+    /// <summary>Null for live streams and videos found in a page.</summary>
+    public VideoAnswer? Answer { get; init; }
 
     /// <summary>This video as the page <paramref name="media"/> was found in shows it.</summary>
     public MediaInfo From(PageMedia media) => new()
@@ -101,10 +118,15 @@ public static class YtDlpJson
         var type = Str(root, "_type");
         if (type is "playlist" or "multi_video")
             return new AnalysisResult { Playlist = ParsePlaylist(root, requestedUrl) };
-        return new AnalysisResult { Video = ParseVideo(root, requestedUrl) };
+        // Live streams and rare protocols need what only a fresh extraction has.
+        bool live = Str(root, "live_status") is not (null or "not_live" or "was_live")
+                    || root.TryGetProperty("is_live", out var l) && l.ValueKind == JsonValueKind.True;
+        bool plain = !root.TryGetProperty("formats", out var formats) || formats.ValueKind != JsonValueKind.Array
+                     || formats.EnumerateArray().All(f => Str(f, "protocol") is null or "http" or "https" or "m3u8" or "m3u8_native" or "http_dash_segments" or "mhtml");
+        return new AnalysisResult { Video = ParseVideo(root, requestedUrl, live || !plain ? null : new VideoAnswer(json)) };
     }
 
-    private static MediaInfo ParseVideo(JsonElement e, string requestedUrl)
+    private static MediaInfo ParseVideo(JsonElement e, string requestedUrl, VideoAnswer? answer)
     {
         var id = Str(e, "id") ?? "";
         var extractor = Str(e, "extractor_key");
@@ -152,6 +174,7 @@ public static class YtDlpJson
             WebpageUrl = Str(e, "webpage_url") ?? Str(e, "original_url") ?? requestedUrl,
             ExtractorKey = extractor,
             Formats = formats,
+            Answer = answer,
         };
     }
 

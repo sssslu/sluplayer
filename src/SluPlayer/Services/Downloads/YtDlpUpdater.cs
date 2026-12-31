@@ -276,7 +276,7 @@ public static class YtDlpUpdater
                 PostToUi(() =>
                 {
                     s.LastYtDlpUpdateCheck = DateTime.Now;
-                    SettingsService.Save();
+                    _ = Task.Run(SettingsService.Save);
                 });
                 var outcome = await UpdateAsync(null, CancellationToken.None).ConfigureAwait(false);
                 if (outcome.Kind == UpdateOutcomeKind.Failed) Log.Warn("background yt-dlp update: " + outcome.Message);

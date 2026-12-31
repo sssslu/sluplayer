@@ -24,17 +24,20 @@ public sealed record PageMedia(string Url, bool IsEmbed, PageSource Source);
 /// </summary>
 public sealed partial class PageMediaCollector
 {
-    private sealed record Found(string Url, Kind Kind, string? Referer, string? Origin, long Size, int Order);
+    private sealed record Found(string Url, Kind Kind, string? Referer, string? Origin, long Size, int Order, DateTime Utc);
 
     private enum Kind { Embed, Manifest, Video, Audio }
 
-    /// <summary>What a media element said about a file it plays (see <see cref="WatchScript"/>).</summary>
-    private sealed record Playing(double Duration, bool Loop, DateTime? EndedUtc);
+    /// <summary>What a video element said about a file it plays (see <see cref="WatchScript"/>).</summary>
+    private sealed record Playing(double Duration, bool Loop, DateTime SeenUtc, DateTime? EndedUtc)
+    {
+        public bool IsShort => Duration <= MaxAdSeconds && !Loop;
+    }
 
     private const int MaxFound = 200;
     private const double MaxAdSeconds = 62;
 
-    /// <summary>For every frame: reports length and end of the files its media elements play, through the top frame.</summary>
+    /// <summary>For every frame: reports length and end of the files its video elements play, through the top frame.</summary>
     public const string WatchScript = """
         (() => {
           if (window.__sluWatch) return; window.__sluWatch = 1;
@@ -43,7 +46,7 @@ public sealed partial class PageMediaCollector
               try { top.postMessage({ __slu: { src: v.currentSrc, duration: v.duration, loop: v.loop, ended } }, '*'); } catch {}
           };
           for (const n of ['loadedmetadata', 'playing', 'ended'])
-            document.addEventListener(n, e => { if (e.target instanceof HTMLMediaElement) send(e.target, n === 'ended'); }, true);
+            document.addEventListener(n, e => { if (e.target instanceof HTMLVideoElement) send(e.target, n === 'ended'); }, true);
           if (top === window) addEventListener('message', e => { if (e.data && e.data.__slu) chrome.webview.postMessage(e.data.__slu); });
         })();
         """;
@@ -59,6 +62,9 @@ public sealed partial class PageMediaCollector
 
     /// <summary>A video was added.</summary>
     public event Action? Changed;
+
+    /// <summary>Scripts run on the page's own thread: a page that hangs must not hold the search.</summary>
+    public static readonly TimeSpan ScriptTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>UTC time of the last addition.</summary>
     public DateTime LastFoundUtc { get; private set; } = DateTime.MaxValue;
@@ -88,11 +94,19 @@ public sealed partial class PageMediaCollector
     }
 
     /// <summary>
-    /// So far there are only short clips that are still playing or have just ended: probably the advertisement before
-    /// the video, which loads when that is over.
+    /// A short clip is playing or has just ended, and so far there is nothing longer: probably the advertisement before
+    /// the video, which loads when that is over. (One from an ad server counts here, although it is never listed.)
     /// </summary>
-    public bool MayBeAdvertisement => Best() is { Count: > 0 } best && best.All(f => f.Kind == Kind.Video && StateOf(f.Url) is { } p
-        && p.Duration <= MaxAdSeconds && !p.Loop && (p.EndedUtc is not { } end || DateTime.UtcNow - end < TimeSpan.FromSeconds(6)));
+    public bool MayBeAdvertisement
+    {
+        get
+        {
+            var now = DateTime.UtcNow;
+            // A clip that never reports its end is waited for as long as it would take.
+            return _playing.Values.Any(p => p.IsShort && now < (p.EndedUtc ?? p.SeenUtc.AddSeconds(p.Duration)).AddSeconds(6))
+                   && Best().All(f => f.Kind == Kind.Video && StateOf(f.Url) is { IsShort: true });
+        }
+    }
 
     private Playing? StateOf(string url)
     {
@@ -115,7 +129,7 @@ public sealed partial class PageMediaCollector
             bool ended = m.GetProperty("ended").GetBoolean();
             var before = _playing.GetValueOrDefault(src);
             _playing[src] = new Playing(m.GetProperty("duration").GetDouble(), m.GetProperty("loop").GetBoolean(),
-                before?.EndedUtc ?? (ended ? DateTime.UtcNow : null));
+                before?.SeenUtc ?? DateTime.UtcNow, before?.EndedUtc ?? (ended ? DateTime.UtcNow : null));
         }
         catch (Exception ex) { Log.Debug("page message ignored: " + ex.Message); } // pages can send anything
     }
@@ -229,7 +243,7 @@ public sealed partial class PageMediaCollector
             return;
         }
         if (_found.Count >= MaxFound) return;
-        _found[url] = new Found(url, kind, referer, origin is "null" ? null : origin, size, _found.Count);
+        _found[url] = new Found(url, kind, referer, origin is "null" ? null : origin, size, _found.Count, DateTime.UtcNow);
         LastFoundUtc = DateTime.UtcNow;
         Changed?.Invoke();
     }
@@ -249,21 +263,29 @@ public sealed partial class PageMediaCollector
             .DistinctBy(f => f.Kind == Kind.Embed || ManifestHintRegex().IsMatch(new Uri(f.Url).Query) ? f.Url : PartKey(new Uri(f.Url)))
             .ToList();
         if (list.Any(f => f.Kind != Kind.Audio)) list.RemoveAll(f => f.Kind == Kind.Audio);
-        // A short clip that played to its end before another video turned up was the advertisement in front of it.
-        int last = list.Count == 0 ? 0 : list.Max(f => f.Order);
-        list.RemoveAll(f => f.Kind == Kind.Video && f.Order < last && StateOf(f.Url) is { Duration: <= MaxAdSeconds, Loop: false, EndedUtc: not null });
+        // A short clip that had played to its end when another video turned up was the advertisement in front of it.
+        var newest = list.Count == 0 ? default : list.Max(f => f.Utc);
+        list.RemoveAll(f => f.Kind == Kind.Video && StateOf(f.Url) is { IsShort: true } p && p.EndedUtc < newest);
         return list;
     }
 
     /// <summary>Videos found from now on belong to the page shown now.</summary>
-    public async Task KeepPageAsync() => _page = (_core.Source, await PageTitleAsync());
+    public async Task KeepPageAsync(CancellationToken ct) => _page = (_core.Source, await PageTitleAsync(ct));
+
+    /// <summary>Adds <paramref name="url"/> when it is a player yt-dlp knows.</summary>
+    public bool AddPlayer(string url)
+    {
+        if (!EmbedRegex().IsMatch(url)) return false;
+        Add(url, Kind.Embed, _core.Source, null, 0);
+        return true;
+    }
 
     /// <summary>The videos with everything a download needs (page title, referer, browser name, cookies).</summary>
-    public async Task<IReadOnlyList<PageMedia>> CollectAsync()
+    public async Task<IReadOnlyList<PageMedia>> CollectAsync(CancellationToken ct = default)
     {
         var best = Best();
         if (best.Count == 0) return [];
-        var (page, title) = _page ?? (_core.Source, await PageTitleAsync());
+        var (page, title) = _page ?? (_core.Source, await PageTitleAsync(ct));
         var agent = _core.Settings.UserAgent;
         var result = new List<PageMedia>();
         int n = 0;
@@ -278,15 +300,15 @@ public sealed partial class PageMediaCollector
         return result;
     }
 
-    private async Task<string> PageTitleAsync()
+    private async Task<string> PageTitleAsync(CancellationToken ct)
     {
         try
         {
             var json = await _core.ExecuteScriptAsync(
-                "(document.querySelector('meta[property=\"og:title\"]')?.content || document.title || '').trim()");
+                "(document.querySelector('meta[property=\"og:title\"]')?.content || document.title || '').trim()").WaitAsync(ScriptTimeout, ct);
             if (System.Text.Json.JsonSerializer.Deserialize<string>(json) is { Length: > 0 } t) return t;
         }
-        catch (Exception ex) { Log.Debug("page title: " + ex.Message); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { Log.Debug("page title: " + ex.Message); }
         return Uri.TryCreate(_core.Source, UriKind.Absolute, out var u) ? u.Host : "영상";
     }
 

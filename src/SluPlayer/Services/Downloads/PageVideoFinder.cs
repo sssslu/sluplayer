@@ -13,12 +13,16 @@ public static class PageVideoFinder
 {
     private static readonly TimeSpan MaxTotal = TimeSpan.FromSeconds(40);   // from the start, whatever the page does
     private static readonly TimeSpan MaxWithAds = TimeSpan.FromSeconds(100); // while an advertisement runs before the video
-    private static readonly TimeSpan MaxLoaded = TimeSpan.FromSeconds(15);  // without a video, after the page has loaded
+    // Without a video: from when the page's text is there (its pictures and advertisements can take forever), and from
+    // when everything has loaded.
+    private static readonly TimeSpan MaxReady = TimeSpan.FromSeconds(15), MaxLoaded = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan MaxGone = TimeSpan.FromSeconds(3);     // the page does not exist (some sites show their app all the same)
     private static readonly TimeSpan HintAfter = TimeSpan.FromSeconds(6);   // then the player address the page declares
     private static readonly TimeSpan Quiet = TimeSpan.FromSeconds(2.5);     // after the last video turned up
 
     // Runs in every frame: starts videos muted, and presses the big play button of the usual players when nothing plays.
-    // Only buttons that say "play" are pressed, then once the middle of the player area; never links.
+    // Only buttons that say "play" are pressed, then once the middle of the player area; never links. Short clips (an
+    // advertisement in front of the video, see PageMediaCollector.MayBeAdvertisement) run at top speed.
     private const string PlayScript = """
         (() => {
           if (window.__sluPlay) return; window.__sluPlay = 1;
@@ -29,8 +33,12 @@ public static class PageVideoFinder
           let runs = 0;
           const tick = () => {
             const videos = [...document.querySelectorAll('video')];
-            for (const v of videos) { v.muted = true; if (v.paused) { const p = v.play(); if (p) p.catch(() => {}); } }
-            if (runs > 2 && !videos.some(v => !v.paused && v.readyState > 1)) {
+            for (const v of videos) {
+              v.muted = true;
+              if (v.duration <= 62 && !v.loop) v.playbackRate = 16;
+              if (v.paused && !v.ended) { const p = v.play(); if (p) p.catch(() => {}); }
+            }
+            if (runs > 2 && !videos.some(v => v.ended || !v.paused && v.readyState > 1)) {
               const b = [...document.querySelectorAll(buttons + ',button[aria-label],button[title],[role=button][aria-label]')]
                 .find(e => !pressed.has(e) && !e.closest('a[href]') && e.offsetWidth > 0 &&
                   (e.matches(buttons) || label.test(e.getAttribute('aria-label') || e.title || '')));
@@ -129,43 +137,79 @@ public static class PageVideoFinder
             core.Settings.AreDefaultScriptDialogsEnabled = false;
             core.NewWindowRequested += (_, e) => e.Handled = true; // pop-ups (ads) are dropped
             var collector = new PageMediaCollector(core);
-            DateTime? loaded = null;
-            bool failed = false;
+            DateTime? ready = null, loaded = null;
+            bool failed = false, gone = false, hinted = false, followed = false;
+            bool errorPage = true; // also while there is no page yet
+            // Pages can go on to others by themselves (and this search does, see below). The next one has as long to appear
+            // as a video in a page that is there.
+            core.NavigationStarting += (_, _) =>
+            {
+                if (ready != null) ready = DateTime.UtcNow;
+                loaded = null;
+                gone = false;
+            };
+            core.ContentLoading += (_, e) =>
+            {
+                ready = loaded = null;
+                errorPage = e.IsErrorPage;
+                if (!followed) hinted = false; // its own hint counts
+            };
+            core.DOMContentLoaded += (_, _) => ready = DateTime.UtcNow;
             core.NavigationCompleted += (_, e) =>
             {
+                if (e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return; // the next one has taken over
                 loaded = DateTime.UtcNow;
-                // A page that answers with an error status still shows something; a dead host does not.
-                if (!e.IsSuccess && e.HttpStatusCode == 0 && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled) failed = true;
+                gone = e.HttpStatusCode is 404 or 410;
+                // A page that answers with an error status can still show something; a dead host does not. (Links that
+                // would start a program end up here too: then the page stays.)
+                if (!e.IsSuccess && e.HttpStatusCode == 0 && errorPage) failed = true;
             };
-            core.ProcessFailed += (_, e) => { Log.Warn($"page search: browser process failed ({e.ProcessFailedKind})"); failed = true; };
+            core.ProcessFailed += (_, e) =>
+            {
+                Log.Warn($"page search: browser process failed ({e.ProcessFailedKind})");
+                // The others (graphics, one frame...) are restarted or not needed.
+                if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited or CoreWebView2ProcessFailedKind.RenderProcessExited) failed = true;
+            };
             await core.AddScriptToExecuteOnDocumentCreatedAsync(PageMediaCollector.WatchScript);
             await core.AddScriptToExecuteOnDocumentCreatedAsync(PlayScript);
             core.Navigate(url);
 
-            bool hinted = false, told = false;
+            bool told = false;
             while (!failed)
             {
                 await Task.Delay(200, ct);
                 var now = DateTime.UtcNow;
-                if (now - started > (collector.MayBeAdvertisement ? MaxWithAds : MaxTotal)) break;
-                if (collector.LastFoundUtc != DateTime.MaxValue && now - collector.LastFoundUtc > Quiet && !collector.MayBeAdvertisement) break;
-                if (!told && now - collector.LastFoundUtc > Quiet)
+                bool ad = collector.MayBeAdvertisement;
+                // Advertisements alone (an ad server's are not listed) can go on forever.
+                if (now - started > (ad && collector.Count > 0 ? MaxWithAds : MaxTotal)) break;
+                if (ad)
                 {
-                    told = true;
-                    waiting();
+                    if (!told && (collector.Count == 0 || now - collector.LastFoundUtc > Quiet))
+                    {
+                        told = true;
+                        waiting();
+                    }
+                    // An ad server's clips alone must not keep the page's own video address (below) from being looked at.
+                    if (collector.Count > 0 || hinted || ready is not { } shown || now - shown < MaxReady) continue;
                 }
-                if (loaded is not { } l || collector.Count > 0) continue;
-                if (now - l > MaxLoaded) break;
-                if (hinted || now - l < HintAfter) continue;
+                if (collector.LastFoundUtc != DateTime.MaxValue && now - collector.LastFoundUtc > Quiet) break;
+                if (collector.Count > 0) continue;
+                if (gone && now - loaded > MaxGone) break;
+                if ((ready ?? loaded) is not { } r) continue; // loaded but never ready: there was no page (a download)
+                if (hinted && (now - r > MaxReady || now - loaded > MaxLoaded)) break;
+                if (hinted || now - r < HintAfter) continue;
                 hinted = true;
-                var hint = System.Text.Json.JsonSerializer.Deserialize<string>(await core.ExecuteScriptAsync(HintScript));
+                string? hint = null;
+                try { hint = System.Text.Json.JsonSerializer.Deserialize<string>(await core.ExecuteScriptAsync(HintScript).WaitAsync(PageMediaCollector.ScriptTimeout, ct)); }
+                catch (TimeoutException) { } // the page is busy with itself
                 if (!UrlTools.IsHttpUrl(hint) || hint == core.Source) continue;
                 Log.Info("page search: following the page's own video address: " + hint);
-                await collector.KeepPageAsync(); // the video keeps this page's title
-                loaded = null;
+                if (collector.AddPlayer(hint!)) continue;
+                await collector.KeepPageAsync(ct); // the video keeps this page's title
+                followed = errorPage = true;
                 core.Navigate(hint);
             }
-            var media = await collector.CollectAsync();
+            var media = await collector.CollectAsync(ct);
             Log.Info($"page search: {media.Count} video(s) in {(DateTime.UtcNow - started).TotalSeconds:0.0} s: {url}");
             return media;
         }
