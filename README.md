@@ -10,7 +10,7 @@
 
 ### **[최신 버전 받기 (Releases)](https://github.com/sssslu/sluplayer/releases/latest)**
 
-최신 버전 **1.4.0**: 이퀄라이저 추가. [변경 사항](https://github.com/sssslu/sluplayer/releases/tag/v1.4.0)
+최신 버전 **1.5.0**: 거의 모든 사이트의 영상 다운로드, 자동 업데이트, 이퀄라이저. [변경 사항](https://github.com/sssslu/sluplayer/releases/tag/v1.5.0)
 
 | 파일 | 설명 |
 |---|---|
@@ -25,7 +25,7 @@
 4. **[설치]**. 관리자 권한은 필요 없다. 설치 위치: `%LOCALAPPDATA%\Programs\SluPlayer`.
 5. 동영상을 더블클릭해서 SluPlayer로 열려면: 동영상 파일 우클릭 → **연결 프로그램 → 다른 앱 선택 → SluPlayer → [항상]**. Windows는 기본 앱을 사용자가 직접 고르게 되어 있다.
 
-- **업데이트**: 새 버전의 설치 프로그램을 실행하면 된다. 설정과 재생 기록은 유지.
+- **업데이트**: 자동. 켤 때 GitHub에 새 버전이 있는지 확인하고, 바뀐 파일만 뒤에서 받아 두었다가 SluPlayer를 끌 때 적용한다. 설정 → 정보에서 끌 수 있다. 1.4 이하는 새 설치 프로그램을 한 번 실행해야 한다. 설정과 재생 기록은 유지.
 - **제거**: Windows 설정 → 앱 → 설치된 앱 → SluPlayer → 제거. "설정과 재생 기록도 삭제"를 고르지 않으면 데이터는 남는다. 다운로드한 파일은 지우지 않는다.
 
 ### 휴대용(zip)
@@ -237,8 +237,8 @@ README.txt               이 문서의 사용자용 부분
 - 네이티브 DLL을 exe 옆에 두는 이유: exe에 넣으면 .NET이 첫 실행 때 `%TEMP%\.net`에 풀어 쓴다. 시작 속도는 같고 임시 폴더에 파일만 쌓인다.
 - `dist\SluPlayer\`에 만든 `portable.txt`와 `data\`는 다시 빌드해도 지우지 않는다.
 - `dist\`(약 1 GB)는 git에 올리지 않는다(`.gitignore`). 다른 위치에 만들려면 `-OutDir`.
-- 배포: `dist\`의 Setup exe, zip, `.sha256` 파일을 GitHub Releases에 올린다.
-- 소스를 `git push`하는 것만으로 배포 파일이 갱신되지는 않는다. 앱·설치 프로그램의 버전을 올리고 변경 사항을 커밋한 뒤 빌드한다. 검증한 커밋에 `v<버전>` 태그를 붙이고, 그 태그의 새 릴리스에 Setup exe·zip·각 `.sha256` 파일을 올려 **Latest**로 공개한다.
+- 배포: `dist\`의 Setup exe, zip, `.sha256` 파일을 GitHub Releases에 올린다. `SluPlayer-<버전>-files.txt`도 꼭 올린다(자동 업데이트가 읽는 목록. 없으면 아무도 업데이트되지 않는다).
+- 소스를 `git push`하는 것만으로 배포 파일이 갱신되지는 않는다. 앱·설치 프로그램의 버전을 올리고 변경 사항을 커밋한 뒤 빌드한다. 검증한 커밋에 `v<버전>` 태그를 붙이고, 그 태그의 새 릴리스에 Setup exe·zip·각 `.sha256`·`files.txt` 파일을 올려 **Latest**로 공개한다.
 
 ### 4. 설치 프로그램
 `build\installer`의 작은 .NET Framework 4.7.2 프로그램(Windows 10 1803 이상·Windows 11에 기본 포함)에 zip을 붙여서 만든다(`build-installer.ps1`).
