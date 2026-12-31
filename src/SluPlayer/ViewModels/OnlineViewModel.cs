@@ -37,6 +37,7 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
         WholePlaylistCommand = new AsyncRelayCommand(() => ResolvePlaylistChoiceAsync(true));
         CloseAnalysisCommand = new RelayCommand(CloseAnalysis);
         RetryAnalysisCommand = new AsyncRelayCommand(() => AnalyzeAsync(_errorUrl ?? UrlText, _lastWholePlaylist));
+        BrowseCommand = new AsyncRelayCommand(BrowseAsync);
 
         PauseCommand = new RelayCommand<DownloadItem>(i => { if (i != null) Manager.Pause(i); });
         ResumeCommand = new RelayCommand<DownloadItem>(i => { if (i != null) Manager.Resume(i); });
@@ -77,9 +78,13 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
     public IAsyncRelayCommand WholePlaylistCommand { get; }
     public IRelayCommand CloseAnalysisCommand { get; }
     public IAsyncRelayCommand RetryAnalysisCommand { get; }
+    public IAsyncRelayCommand BrowseCommand { get; }
 
     private bool _isAnalyzing;
     public bool IsAnalyzing { get => _isAnalyzing; private set => SetProperty(ref _isAnalyzing, value); }
+
+    private string _analyzingText = "";
+    public string AnalyzingText { get => _analyzingText; private set => SetProperty(ref _analyzingText, value); }
 
     private VideoAnalysisViewModel? _video;
     public VideoAnalysisViewModel? Video { get => _video; private set => SetProperty(ref _video, value); }
@@ -111,11 +116,16 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
     private bool _canRetryAnalysis;
     public bool CanRetryAnalysis { get => _canRetryAnalysis; private set => SetProperty(ref _canRetryAnalysis, value); }
 
+    private bool _canBrowse;
+    /// <summary>The failed link is a web page the user can open here to find its video.</summary>
+    public bool CanBrowse { get => _canBrowse; private set => SetProperty(ref _canBrowse, value); }
+
     private string? _errorUrl;
 
-    private void ShowMessage(string? text, bool error = false, bool needsLogin = false, string? retryUrl = null)
+    private void ShowMessage(string? text, bool error = false, bool needsLogin = false, string? retryUrl = null, bool canBrowse = false)
     {
         _errorUrl = retryUrl;
+        CanBrowse = canBrowse;
         Message = text;
         MessageIsError = error;
         MessageNeedsLogin = needsLogin;
@@ -180,11 +190,8 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var cts = new CancellationTokenSource();
-        _analysisCts = cts;
-        IsAnalyzing = true;
         _lastWholePlaylist = wholePlaylist;
-        try
+        await RunAnalysisAsync(url, async ct =>
         {
             var analyzeUrl = url;
             if (wholePlaylist == false && UrlTools.YouTubeVideoId(url) is { } vid) analyzeUrl = UrlTools.YouTubeWatchUrl(vid);
@@ -192,7 +199,51 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
             // them from the watch page, so the original link is kept for them.
             if (wholePlaylist == true && UrlTools.YouTubeListId(url) is { } list && !list.StartsWith("RD", StringComparison.Ordinal))
                 analyzeUrl = UrlTools.YouTubePlaylistUrl(list);
-            var result = await YtDlpService.AnalyzeAsync(analyzeUrl, wholePlaylist == true, cts.Token);
+            try
+            {
+                return await YtDlpService.AnalyzeAsync(analyzeUrl, wholePlaylist == true, ct);
+            }
+            catch (YtDlpException ex) when (CanSearchPage(url, ex.Error.Kind))
+            {
+                // yt-dlp reads the page's text only: open it in a (hidden) browser and see what its player loads.
+                ct.ThrowIfCancellationRequested();
+                AnalyzingText = "페이지에서 영상 찾는 중…";
+                var media = await PageVideoFinder.FindAsync(url, ct, () => AnalyzingText = "앞 광고 기다리는 중…");
+                if (media.Count == 0)
+                    throw ex.Error.Kind == YtErrorKind.UnsupportedUrl
+                        ? new YtDlpException(ex.Error with { Message = "영상을 찾지 못함" }) : ex;
+                return await YtDlpService.AnalyzePageAsync(media, ct);
+            }
+        });
+    }
+
+    /// <summary>Sites with an extractor that works get their own message; a page's player can help with the rest.</summary>
+    private static bool CanSearchPage(string url, YtErrorKind kind)
+        => !UrlTools.IsYouTube(url) && !UrlTools.IsX(url) && !UrlTools.IsInstagram(url)
+           && kind is YtErrorKind.UnsupportedUrl or YtErrorKind.Http403 or YtErrorKind.LoginRequired or YtErrorKind.Unavailable
+               or YtErrorKind.Network or YtErrorKind.Other;
+
+    /// <summary>"브라우저에서 찾기": the user opens the video in a window, for pages that want a click or a sign-in first.</summary>
+    private async Task BrowseAsync()
+    {
+        if (_errorUrl is not { } url) return;
+        var media = await PageBrowserDialog.ShowAsync(url, OnlineFormat.ActiveWindow(_shell) ?? _shell.Window);
+        if (media.Count == 0) return;
+        _analysisCts?.Cancel();
+        CloseAnalysis();
+        await RunAnalysisAsync(url, ct => YtDlpService.AnalyzePageAsync(media, ct));
+    }
+
+    /// <summary>Runs one analysis (a new one replaces it) and shows its card or its error.</summary>
+    private async Task RunAnalysisAsync(string url, Func<CancellationToken, Task<AnalysisResult>> analyze)
+    {
+        var cts = new CancellationTokenSource();
+        _analysisCts = cts;
+        AnalyzingText = "분석 중…";
+        IsAnalyzing = true;
+        try
+        {
+            var result = await analyze(cts.Token);
             if (cts.IsCancellationRequested) return;
             if (result.Video != null)
                 Video = new VideoAnalysisViewModel(_shell, result.Video, v => Enqueue([v.CreateRequest()]));
@@ -202,7 +253,8 @@ public sealed class OnlineViewModel : ObservableObject, IDisposable
         catch (OperationCanceledException) { }
         catch (YtDlpException ex)
         {
-            if (!cts.IsCancellationRequested) ShowMessage(ex.Error.Message, error: true, ex.Error.NeedsLogin, url);
+            if (!cts.IsCancellationRequested)
+                ShowMessage(ex.Error.Message, error: true, ex.Error.NeedsLogin, url, CanSearchPage(url, ex.Error.Kind));
         }
         catch (Exception ex)
         {

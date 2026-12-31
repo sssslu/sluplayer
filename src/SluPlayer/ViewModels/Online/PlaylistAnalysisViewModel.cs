@@ -85,8 +85,8 @@ public sealed class PlaylistAnalysisViewModel : DownloadOptionsViewModel
         var options = BuildOptions();
         return entries.Where(e => !e.IsPlaylist)
             .Select(e => new DownloadRequest(e.Url, options, e.Title, e.Entry.Channel ?? Info.Uploader, e.Entry.Thumbnail,
-                e.Entry.Duration, Key: UrlTools.Key(e.Url, e.Entry.IeKey, e.Entry.Id), FromPlaylist: true,
-                PlaylistItem: e.Entry.Item))
+                e.Entry.Duration, Key: UrlTools.Key(e.Url, e.Entry.IeKey, e.Entry.Id), FromPlaylist: e.Entry.Source == null,
+                PlaylistItem: e.Entry.Item, Source: e.Entry.Source))
             .ToList();
     }
 }

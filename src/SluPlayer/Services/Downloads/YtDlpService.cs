@@ -121,11 +121,13 @@ public static class YtDlpService
     /// Single video → full info with formats; playlist/channel → flat entries.
     /// <paramref name="wholePlaylist"/> decides "watch?v=…&amp;list=…" links (false = only the video).
     /// </summary>
-    public static async Task<AnalysisResult> AnalyzeAsync(string url, bool wholePlaylist, CancellationToken ct)
+    /// <param name="source">The page the link was found in (its headers and cookies go along).</param>
+    public static async Task<AnalysisResult> AnalyzeAsync(string url, bool wholePlaylist, CancellationToken ct, PageSource? source = null)
     {
         var t = Tools ?? throw new YtDlpException(YtDlpError.EngineMissing());
-        using var cookies = CookieLease.Acquire();
+        using var cookies = CookieLease.Acquire(source?.Cookies);
         var args = CommonArgs(t, cookies);
+        args.AddRange(SourceArgs(source));
         args.AddRange(["-J", "--flat-playlist", wholePlaylist ? "--yes-playlist" : "--no-playlist",
             "--playlist-end", "1000", "--", url]);
         var (code, stdout, stderr) = await RunCaptureAsync(t, args, TimeSpan.FromSeconds(150), ct).ConfigureAwait(false);
@@ -141,6 +143,58 @@ public static class YtDlpService
             Log.Error("could not parse yt-dlp JSON", ex);
             throw new YtDlpException(new YtDlpError(YtErrorKind.Other, "분석 결과 읽기 실패. 엔진 업데이트 필요", false, ex.Message));
         }
+    }
+
+    /// <summary>The request headers the page's own player sends (many video servers check them).</summary>
+    public static IEnumerable<string> SourceArgs(PageSource? source)
+    {
+        if (source == null) yield break;
+        if (source.UserAgent is { Length: > 0 } ua) { yield return "--user-agent"; yield return ua; }
+        if (source.Referer is { Length: > 0 } referer) { yield return "--add-headers"; yield return "Referer:" + referer; }
+        if (source.Origin is { Length: > 0 } origin) { yield return "--add-headers"; yield return "Origin:" + origin; }
+    }
+
+    private const int MaxPageMedia = 12;
+
+    /// <summary>
+    /// Details of the videos found in a web page: one → its formats, several → a list, longest first (ads and previews
+    /// are short). Ones yt-dlp can't read are left out; when that is all of them, the first one's error is thrown.
+    /// </summary>
+    public static async Task<AnalysisResult> AnalyzePageAsync(IReadOnlyList<PageMedia> media, CancellationToken ct)
+    {
+        using var slots = new SemaphoreSlim(3);
+        var results = await Task.WhenAll(media.Take(MaxPageMedia).Select(async m =>
+        {
+            await slots.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                return (Media: m, Result: await AnalyzeAsync(m.Url, false, ct, m.Source).ConfigureAwait(false), Error: (YtDlpException?)null);
+            }
+            catch (YtDlpException ex)
+            {
+                return (Media: m, Result: (AnalysisResult?)null, Error: ex);
+            }
+            finally { slots.Release(); }
+        })).ConfigureAwait(false);
+
+        var videos = results.Where(r => r.Result?.Video is { } v && v.Formats.Any(f => f.IsUsable))
+            .Select(r => r.Result!.Video!.From(r.Media)).ToList();
+        if (videos.Count == 1) return new AnalysisResult { Video = videos[0] };
+        if (videos.Count == 0)
+            throw results.Select(r => r.Error).FirstOrDefault(e => e != null)
+                  ?? new YtDlpException(new YtDlpError(YtErrorKind.UnsupportedUrl, "지원하지 않는 링크", false, null));
+        return new AnalysisResult
+        {
+            Playlist = new PlaylistInfo
+            {
+                Title = Uri.TryCreate(media[0].Source.PageUrl, UriKind.Absolute, out var page) ? page.Host : "영상",
+                Entries = videos.OrderByDescending(v => v.Duration ?? 0).Select(v => new PlaylistEntryInfo
+                {
+                    Id = v.Id, Url = v.WebpageUrl, Title = v.Title, Duration = v.Duration, Channel = v.Uploader,
+                    Thumbnail = v.Thumbnail, IeKey = v.ExtractorKey, Source = v.Source,
+                }).ToList(),
+            },
+        };
     }
 
     internal static string Describe(IReadOnlyList<string> args)
@@ -177,14 +231,15 @@ public sealed class CookieLease : IDisposable
     /// run; no arguments when signed out. The copy is a new file, so never read-only: yt-dlp saves it again at exit and
     /// fails with exit code 1 when it can't.
     /// </summary>
-    public static CookieLease Acquire()
+    /// <param name="page">Cookies of the page a video was found in, for its server.</param>
+    public static CookieLease Acquire(IReadOnlyList<CookieRecord>? page = null)
     {
-        if (!YtDlpCookies.HasAny) return new CookieLease([], null);
+        if (!YtDlpCookies.HasAny && page is not { Count: > 0 }) return new CookieLease([], null);
         try
         {
             Directory.CreateDirectory(RunDir);
             var tmp = Path.Combine(RunDir, Guid.NewGuid().ToString("N") + ".txt");
-            return YtDlpCookies.WriteMerged(tmp) ? new CookieLease(["--cookies", tmp], tmp) : new CookieLease([], null);
+            return YtDlpCookies.WriteMerged(tmp, page) ? new CookieLease(["--cookies", tmp], tmp) : new CookieLease([], null);
         }
         catch (Exception ex)
         {

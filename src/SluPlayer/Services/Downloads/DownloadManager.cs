@@ -101,6 +101,7 @@ public sealed class DownloadManager
                 OutputDir = dir,
                 FromPlaylist = r.FromPlaylist,
                 PlaylistItem = r.PlaylistItem,
+                Source = r.Source,
                 Title = string.IsNullOrWhiteSpace(r.Title) ? r.Url : r.Title!,
                 Uploader = r.Uploader,
                 ThumbnailUrl = r.ThumbnailUrl,
@@ -290,7 +291,7 @@ public sealed class DownloadManager
             // then blocks for the SMB timeout). Awaiting first also returns Start() before anything can fail, so a
             // queue of failing items is never worked through inside one call.
             var dir = item.OutputDir;
-            var (tools, lease, folderError) = await Task.Run(() => Prepare(dir));
+            var (tools, lease, folderError) = await Task.Run(() => Prepare(dir, item.Source));
             cookies = lease;
             if (job.Stop != StopReason.None)
             {
@@ -309,7 +310,7 @@ public sealed class DownloadManager
                 return;
             }
 
-            var args = DownloadArgs.Build(item.Options, dir, item.Url, item.FromPlaylist, tools, lease, item.NameSuffix, item.PlaylistItem);
+            var args = DownloadArgs.Build(item.Options, dir, item.Url, item.FromPlaylist, tools, lease, item.NameSuffix, item.PlaylistItem, item.Source);
             item.FirstStartedUtc ??= DateTime.UtcNow;
             job.Process = YtDlpProcess.Start(tools, args, (line, isErr) => _ui.BeginInvoke(() => OnLine(job, line, isErr)));
             if (job.Stop != StopReason.None) job.Process.Kill(); // paused/cancelled while starting
@@ -346,7 +347,7 @@ public sealed class DownloadManager
     /// The thread-pool part of starting a download: engine paths, the output folder and the cookies copy
     /// (null when the engine is missing or the folder could not be created).
     /// </summary>
-    private static (ToolPaths? Tools, CookieLease? Cookies, Exception? FolderError) Prepare(string dir)
+    private static (ToolPaths? Tools, CookieLease? Cookies, Exception? FolderError) Prepare(string dir, PageSource? source)
     {
         var tools = YtDlpService.Tools;
         if (tools == null) return (null, null, null);
@@ -358,7 +359,7 @@ public sealed class DownloadManager
         {
             return (tools, null, ex);
         }
-        return (tools, CookieLease.Acquire(), null);
+        return (tools, CookieLease.Acquire(source?.Cookies), null);
     }
 
     private void Finish(Job job, int exitCode)
@@ -417,6 +418,9 @@ public sealed class DownloadManager
         var err = YtDlpError.From(stderr, item.Url, downloading: true);
         if (exitCode == 0 && err.Kind == YtErrorKind.Other)
             err = err with { Message = "받은 파일 없음" };
+        // Links found in a page are usually signed for a few hours: the page hands out new ones.
+        if (item.Source?.Title != null && err.Kind is YtErrorKind.Http403 or YtErrorKind.Unavailable)
+            err = err with { Message = "링크 만료. 페이지 다시 분석 필요" };
         Log.Warn($"download failed ({exitCode}): {item.Url}: {err.Detail ?? err.Message}");
         Fail(item, err);
     }

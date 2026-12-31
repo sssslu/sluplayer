@@ -48,6 +48,9 @@ public static class AppPaths
     /// <summary>WebView2 user-data folder for the in-app X sign-in window (its own, so each sign-out clears one site).</summary>
     public static string XWebView2DataDir => Path.Combine(LocalDir, "webview2-x");
 
+    /// <summary>WebView2 user-data folder for finding videos in web pages (InPrivate: only the browser's own files).</summary>
+    public static string PageWebView2DataDir => Path.Combine(LocalDir, "webview2-page");
+
     public static string DefaultDownloadDir => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "SluPlayer");
 

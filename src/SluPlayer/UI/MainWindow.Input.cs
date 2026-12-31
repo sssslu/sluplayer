@@ -5,6 +5,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using SluPlayer.Core.Interop;
 using SluPlayer.Core.Player;
+using SluPlayer.UI.Views;
 
 namespace SluPlayer.UI;
 
@@ -132,6 +133,7 @@ public partial class MainWindow
     /// <summary>
     /// Command-line control of a running instance (used by scripts/tests): --key=Ctrl+Right, --fullscreen,
     /// --windowed, --player, --page=download|online|settings, --controls, --menu, --seek=SECONDS, --upscale and --framegen (toggles), --eq=on|off|g1,...,g10,
+    /// --analyze=URL (download window), --browse, --take (downloads what the analysis found),
     /// --dump-state=FILE, --quit.
     /// </summary>
     public void ExecuteCommandArg(string arg)
@@ -186,6 +188,9 @@ public partial class MainWindow
                 _player.ApplyEqualizer();
                 SaveSettings();
                 break;
+            case "analyze" when value.Length > 0: DownloadUrl(value); break;
+            case "browse": (_downloadWindow?.Page as OnlineView)?.Browse(); break;
+            case "take": (_downloadWindow?.Page as OnlineView)?.TakeResult(); break;
             case "dump-state" when value.Length > 0:
                 DumpState(value);
                 break;
@@ -220,6 +225,7 @@ public partial class MainWindow
             ["canFrameGen"] = p.CanFrameGen,
             ["videoFilters"] = p.GetRaw("vf"),
             ["audioFilters"] = p.GetRaw("af"),
+            ["online"] = (_downloadWindow?.Page as OnlineView)?.DumpState(),
             ["filteredFps"] = p.GetRaw("estimated-vf-fps"),
             ["droppedFrames"] = p.GetRaw("frame-drop-count"),
             ["videoCodec"] = p.GetRaw("video-codec"),

@@ -58,6 +58,10 @@ public static partial class UrlTools
         return false;
     }
 
+    public static bool IsInstagram(string? url)
+        => Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var u)
+           && (u.Host.Equals("instagram.com", StringComparison.OrdinalIgnoreCase) || u.Host.EndsWith(".instagram.com", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>An x.com or twitter.com link.</summary>
     public static bool IsX(string? url) => Uri.TryCreate(url?.Trim(), UriKind.Absolute, out var u) && IsXHost(u.Host);
 

@@ -16,7 +16,8 @@ public sealed record DownloadRequest(
     double? Duration = null,
     string? Key = null,
     bool FromPlaylist = false,
-    int? PlaylistItem = null);
+    int? PlaylistItem = null,
+    PageSource? Source = null);
 
 /// <summary>One list/history entry. Observable; only touched on the UI thread.</summary>
 public sealed class DownloadItem : ObservableObject
@@ -30,6 +31,8 @@ public sealed class DownloadItem : ObservableObject
     public bool FromPlaylist { get; init; }
     /// <summary>Which video of a multi-video post <see cref="Url"/> is (1-based), or null.</summary>
     public int? PlaylistItem { get; init; }
+    /// <summary>The web page the video was found in, or null (its cookies are gone after a restart).</summary>
+    public PageSource? Source { get; init; }
     public DateTime CreatedAt { get; init; } = DateTime.Now;
 
     /// <summary>UTC time the item was first started (partial-file cleanup only deletes side files newer than this).</summary>
@@ -231,7 +234,7 @@ public sealed class DownloadItem : ObservableObject
     public DownloadRecord ToRecord() => new()
     {
         Id = Id, Seq = Seq, Url = Url, Key = Key, Options = Options, OutputDir = OutputDir, FromPlaylist = FromPlaylist,
-        PlaylistItem = PlaylistItem, CreatedAt = CreatedAt, FirstStartedUtc = FirstStartedUtc, Title = Title, Uploader = Uploader,
+        PlaylistItem = PlaylistItem, Source = Source, CreatedAt = CreatedAt, FirstStartedUtc = FirstStartedUtc, Title = Title, Uploader = Uploader,
         ThumbnailUrl = ThumbnailUrl, Duration = Duration, State = State, Progress = Progress, ProgressKnown = ProgressKnown,
         TotalBytes = TotalBytes, DownloadedBytes = DownloadedBytes, FilePath = FilePath, PartialName = PartialName,
         NameSuffix = NameSuffix, FormatIds = FormatIds, Error = Error, ErrorKind = ErrorKind, NeedsLogin = NeedsLogin,
@@ -252,6 +255,7 @@ public sealed class DownloadItem : ObservableObject
             OutputDir = r.OutputDir ?? "",
             FromPlaylist = r.FromPlaylist,
             PlaylistItem = r.PlaylistItem is > 0 ? r.PlaylistItem : null,
+            Source = r.Source,
             CreatedAt = r.CreatedAt,
             FirstStartedUtc = r.FirstStartedUtc,
             CompletedAt = r.CompletedAt,
@@ -290,6 +294,7 @@ public sealed class DownloadRecord
     public string? OutputDir { get; set; }
     public bool FromPlaylist { get; set; }
     public int? PlaylistItem { get; set; }
+    public PageSource? Source { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime? FirstStartedUtc { get; set; }
     public string? Title { get; set; }

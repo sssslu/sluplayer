@@ -17,9 +17,10 @@ public static class YtDlpCookies
     /// Writes every saved sign-in into a new cookies file at <paramref name="path"/> (never one of the saved files:
     /// yt-dlp rewrites its --cookies file when it exits). False, and nothing written, when there is none.
     /// </summary>
-    public static bool WriteMerged(string path)
+    /// <param name="extra">Cookies of one page for one run; a saved sign-in wins over them.</param>
+    public static bool WriteMerged(string path, IReadOnlyList<CookieRecord>? extra = null)
     {
-        var cookies = new List<CookieRecord>();
+        var cookies = new List<CookieRecord>(extra ?? []);
         foreach (var site in LoginSite.All)
         {
             string text;

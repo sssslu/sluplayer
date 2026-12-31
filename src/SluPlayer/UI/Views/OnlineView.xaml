@@ -316,7 +316,7 @@
             <DockPanel x:Name="AnalyzingLine" Margin="0,10,0,0" Visibility="{Binding IsAnalyzing, Converter={StaticResource Vis}}">
                 <Button x:Name="CancelAnalysisButton" DockPanel.Dock="Right" Style="{StaticResource SmallLink}" Content="취소"
                         Command="{Binding CancelAnalysisCommand}" />
-                <TextBlock Text="분석 중…" Style="{StaticResource Caption}" Foreground="{StaticResource Brush.TextSecondary}" Margin="0,0,12,0" />
+                <TextBlock Text="{Binding AnalyzingText}" Style="{StaticResource Caption}" Foreground="{StaticResource Brush.TextSecondary}" Margin="0,0,12,0" />
                 <ProgressBar IsIndeterminate="True" Height="3" VerticalAlignment="Center" />
             </DockPanel>
             <StackPanel x:Name="PlaylistChoiceLine" Orientation="Horizontal" Margin="0,10,0,0"
@@ -330,6 +330,8 @@
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button x:Name="MessageLoginButton" Style="{StaticResource SmallPrimary}" Content="로그인" Margin="12,0,0,0"
                             Visibility="{Binding MessageNeedsLogin, Converter={StaticResource Vis}}" Command="{Binding LoginCommand}" />
+                    <Button x:Name="BrowseButton" Style="{StaticResource SmallPrimary}" Content="브라우저에서 찾기" Margin="12,0,0,0"
+                            Visibility="{Binding CanBrowse, Converter={StaticResource Vis}}" Command="{Binding BrowseCommand}" />
                     <Button x:Name="RetryAnalysisButton" Style="{StaticResource SmallButton}" Content="다시 시도" Margin="6,0,0,0"
                             Visibility="{Binding CanRetryAnalysis, Converter={StaticResource Vis}}" Command="{Binding RetryAnalysisCommand}" />
                 </StackPanel>

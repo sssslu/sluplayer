@@ -44,6 +44,15 @@ public sealed class MediaInfo
     public string WebpageUrl { get; init; } = "";
     public string? ExtractorKey { get; init; }
     public IReadOnlyList<MediaFormat> Formats { get; init; } = [];
+    /// <summary>Set for a video found in a web page (<see cref="PageVideoFinder"/>).</summary>
+    public PageSource? Source { get; init; }
+
+    /// <summary>This video as the page <paramref name="media"/> was found in shows it.</summary>
+    public MediaInfo From(PageMedia media) => new()
+    {
+        Id = Id, Title = media.Source.Title ?? Title, Uploader = Uploader, Duration = Duration, Thumbnail = Thumbnail,
+        WebpageUrl = media.Url, ExtractorKey = ExtractorKey, Formats = Formats, Source = media.Source,
+    };
 }
 
 public sealed class PlaylistEntryInfo
@@ -64,6 +73,9 @@ public sealed class PlaylistEntryInfo
     /// is then the post, and the download picks this item.
     /// </summary>
     public int? Item { get; init; }
+
+    /// <summary>Set for a video found in a web page (<see cref="PageVideoFinder"/>).</summary>
+    public PageSource? Source { get; init; }
 }
 
 public sealed class PlaylistInfo

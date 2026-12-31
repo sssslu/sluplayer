@@ -59,22 +59,28 @@ public static class DownloadArgs
 
 
     /// <summary>The output template with an optional " (2)" style suffix (used when the plain name is taken).</summary>
-    public static string Template(string? suffix)
-        => string.IsNullOrEmpty(suffix) ? OutputTemplate : "%(title).150B [%(id)s]" + suffix.Replace("%", "%%") + ".%(ext)s";
+    /// <param name="withId">False for videos found in a page: their id is only a file name like "master".</param>
+    public static string Template(string? suffix, bool withId = true)
+        => string.IsNullOrEmpty(suffix) && withId ? OutputTemplate
+            : "%(title).150B" + (withId ? " [%(id)s]" : "") + (suffix ?? "").Replace("%", "%%") + ".%(ext)s";
 
     /// <param name="batch">Playlist/batch items: polite pauses between requests (YouTube may block fast batches).</param>
     /// <param name="nameSuffix">Appended to the file name when a different download already uses the plain name.</param>
     /// <param name="playlistItem">One video of a multi-video post (Instagram, X): the post URL alone gets all of them.</param>
+    /// <param name="source">The page the video was found in.</param>
     public static List<string> Build(DownloadOptions o, string outputDir, string url, bool batch,
-        ToolPaths t, CookieLease cookies, string? nameSuffix = null, int? playlistItem = null)
+        ToolPaths t, CookieLease cookies, string? nameSuffix = null, int? playlistItem = null, PageSource? source = null)
     {
         var a = YtDlpService.CommonArgs(t, cookies);
+        a.AddRange(YtDlpService.SourceArgs(source));
+        // yt-dlp only sees the media file: the page's title replaces the one it makes up from the file name.
+        if (source?.Title is { } title) a.AddRange(["--replace-in-metadata", "title", "^.*$", title.Replace(@"\", @"\\")]);
         a.AddRange(playlistItem is int n
             ? ["--yes-playlist", "--playlist-items", n.ToString(CultureInfo.InvariantCulture)]
             : ["--no-playlist"]);
         a.AddRange([
             "--no-mtime",
-            "-P", outputDir, "-o", Template(nameSuffix),
+            "-P", outputDir, "-o", Template(nameSuffix, withId: source?.Title == null),
             // Parallel HLS/DASH fragments are much faster.
             "--concurrent-fragments", "4",
             "--newline", "--progress", "--progress-delta", "0.5",
